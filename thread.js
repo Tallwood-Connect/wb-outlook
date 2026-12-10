@@ -308,36 +308,126 @@
   /* A straight run of replies stays at one level. Only where a message was answered more than once does each
      answer get its own indented branch, with a line down the side. */
   const LINES = ["#8FA3B8", "#9BB89B", "#C5A56B", "#B58FB8"];
-  function pageHtml(meta, opts) {
-    const linkFor = opts && opts.linkFor, topLink = safeUrl(opts && opts.topLink);
+  // The messages in the order they are drawn, top to bottom (newest replies first), with their branch lines.
+  function treeBody(meta, opts) {
+    const linkFor = opts && opts.linkFor;
     const { parent, order } = resolveParents(meta.entries);
     const kids = new Map(order.map((e) => [e.id, []]));
     const roots = [];
     for (const e of order) { const p = parent.get(e.id); (p ? kids.get(p.id) : roots).push(e); }
+    const ids = [];
     const draw = (e, depth) => { // whatever answered a message first (the newest replies at the top), then the message itself
       let h = "";
       const k = kids.get(e.id), rev = k.slice().reverse();
       if (k.length === 1) h += draw(k[0], depth);
       else for (const c of rev) h += `<div style="margin:0 0 6px 10px;padding-left:14px;border-left:3px solid ${LINES[(depth + k.indexOf(c)) % LINES.length]}">${draw(c, depth + 1)}</div>`;
+      ids.push(e.id);
       return h + entryHtml(e, linkFor);
     };
-    const { html: body, css: picCss } = dedupePictures(roots.slice().reverse().map((r) => draw(r, 0)).join(""));
-    const first = order.length ? fmtWhen(order[0].at).replace(/, \d+:\d+ [ap]m$/i, "") : "", last = order.length ? fmtWhen(order[order.length - 1].at).replace(/, \d+:\d+ [ap]m$/i, "") : "";
+    const html = roots.slice().reverse().map((r) => draw(r, 0)).join("");
     const branched = [...kids.values()].some((k) => k.length > 1);
+    return { html, order, branched, roots: roots.length, ids }; // ids: top to bottom, as drawn (each message after the replies to it)
+  }
+  function docShell(inner, picCss) {
     return `<!doctype html><html><head><meta charset="utf-8">` +
       `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">` +
       `<style>@page{size:A4;margin:16mm 14mm}` +
       `.eb img{max-width:100%!important;height:auto!important}` + // pictures keep their proportions
       `.eb *{break-inside:auto!important;page-break-inside:auto!important;min-height:0!important}` + // long emails flow across pages without gaps
       `.eb div:empty,.eb p:empty{display:none!important}` +
-      `.eb p[class*=MsoNormal],.eb li[class*=MsoNormal]{margin:0}${picCss}</style></head>` +
-      `<body style="margin:0"><div style="font:13px Arial,Helvetica,sans-serif;border-bottom:2px solid #333;padding-bottom:8px;margin-bottom:16px">` +
+      `.eb p[class*=MsoNormal],.eb li[class*=MsoNormal]{margin:0}${picCss || ""}</style></head>` +
+      `<body style="margin:0">${inner}</body></html>`;
+  }
+  const dateOnly = (t) => fmtWhen(t).replace(/, \d+:\d+ [ap]m$/i, "");
+  function convHeaderHtml(meta, order, branched, topLink) {
+    const first = order.length ? dateOnly(order[0].at) : "", last = order.length ? dateOnly(order[order.length - 1].at) : "";
+    return `<div style="font:13px Arial,Helvetica,sans-serif;border-bottom:2px solid #333;padding-bottom:8px;margin-bottom:16px">` +
       `<div style="font-size:11px;letter-spacing:1px;color:#777;text-transform:uppercase">Email conversation</div>` +
       `<div style="font-size:19px;font-weight:bold;margin:2px 0 4px">${esc(meta.subject || "(No subject)")}</div>` +
       `<div style="color:#555">${order.length} message${order.length === 1 ? "" : "s"} · ${esc(last)}${first !== last ? " back to " + esc(first) : ""} · newest first${branched ? " · indented lines show separate branches of replies" : ""}</div>` +
-      (topLink ? `<div style="margin-top:3px"><a href="${esc(topLink)}" style="color:#1A5FB4">Open this job's correspondence in Wunderbuild</a></div>` : "") + `</div>` +
-      body + `</body></html>`;
+      (topLink ? `<div style="margin-top:3px"><a href="${esc(topLink)}" style="color:#1A5FB4">Open this job's correspondence in Wunderbuild</a></div>` : "") + `</div>`;
   }
+  // The whole conversation as one page (header, then every message): used when the PDF service numbers the pages itself.
+  function pageHtml(meta, opts) {
+    const t = treeBody(meta, opts);
+    const { html: body, css: picCss } = dedupePictures(t.html);
+    return docShell(convHeaderHtml(meta, t.order, t.branched, safeUrl(opts && opts.topLink)) + body, picCss);
+  }
+  // Since add-in 1.137 a conversation PDF is put together from two parts, so a new reply can be added without drawing the whole
+  // thread again: a cover (the header and a list of the messages) and the messages themselves, newest first.
+  function coverHtml(meta, opts) {
+    const t = treeBody(meta, opts);
+    const rows = t.order.slice().reverse().map((e) => `<tr><td style="padding:4px 8px 4px 0;white-space:nowrap;vertical-align:top">${esc(fmtWhen(e.at))}</td>` +
+      `<td style="padding:4px 8px 4px 0;vertical-align:top">${esc(e.from || "")}${e.dir === "sent" ? ' <span style="color:#777">(sent)</span>' : ""}</td>` +
+      `<td style="padding:4px 0;vertical-align:top;color:#555">${(e.atts || []).length ? `${(e.atts || []).length} attachment${(e.atts || []).length === 1 ? "" : "s"}` : ""}</td></tr>`).join("");
+    return docShell(convHeaderHtml(meta, t.order, t.branched, safeUrl(opts && opts.topLink)) +
+      `<div style="font:12px Arial,Helvetica,sans-serif"><div style="font-weight:bold;margin:0 0 6px">Messages in this PDF (newest first)</div>` +
+      `<table style="border-collapse:collapse;width:100%">${rows}</table></div>`);
+  }
+  function entriesHtml(meta, opts) {
+    const t = treeBody(meta, opts);
+    const { html: body, css: picCss } = dedupePictures(t.html);
+    return docShell(body, picCss);
+  }
+  // Can this email simply go on top of the messages already drawn? Only when the thread is one straight line of replies, the email
+  // is the newest at its end, and every other message keeps its place. Anything else (a branch, an email saved again) is drawn afresh.
+  function canAddOnTop(oldMeta, newMeta, id) {
+    if (!oldMeta || oldMeta.layout !== 2 || !(oldMeta.coverPages >= 1) || (oldMeta.inc || 0) >= 10) return false;
+    if (oldMeta.entries.some((x) => x.id === id)) return false;
+    const a = treeBody(newMeta), b = treeBody(oldMeta);
+    if (a.branched || b.branched || a.roots > 1 || b.roots > 1) return false;
+    return a.ids.length === b.ids.length + 1 && a.ids[0] === id && a.ids.slice(1).every((x, i) => x === b.ids[i]);
+  }
+
+  /* ---- joining rendered parts and numbering the pages (pdf-lib) ---- */
+  // Each page's own drawing is kept between two marker streams ("q" before, "Q" after); the page number is drawn after them.
+  // When a page is reused in a later PDF, whatever follows the closing marker (the old number) is dropped and a new number drawn.
+  const OPEN = "q\n% wb-open\n", CLOSE = "Q\n% wb-close\n";
+  const streamText = (L, ctx, ref) => {
+    try { const s = ctx.lookup(ref); if (!(s instanceof L.PDFRawStream) || s.dict.get(L.PDFName.of("Filter"))) return ""; return new TextDecoder().decode(s.contents); } catch { return ""; }
+  };
+  function contentsArray(L, doc, page) {
+    const key = L.PDFName.of("Contents");
+    const c = page.node.get(key);
+    if (c instanceof L.PDFArray) return c;
+    const arr = doc.context.obj(c ? [c] : []);
+    page.node.set(key, arr);
+    return arr;
+  }
+  // Wraps the page's own drawing between the markers once. On a page reused from an earlier PDF, only what lies between the markers is
+  // kept: pdf-lib's own wrapper and the old page number around them are dropped (pdf-lib adds a fresh wrapper when the new number is drawn).
+  function prepPage(L, doc, page) {
+    const arr = contentsArray(L, doc, page), ctx = doc.context;
+    const n = arr.size();
+    let open = -1, close = -1;
+    for (let i = 0; i < n; i++) if (streamText(L, ctx, arr.get(i)) === OPEN) { open = i; break; }
+    if (open >= 0) for (let i = n - 1; i > open; i--) if (streamText(L, ctx, arr.get(i)) === CLOSE) { close = i; break; }
+    if (open >= 0 && close > open) {
+      for (let i = n - 1; i > close; i--) arr.remove(i);
+      for (let i = open - 1; i >= 0; i--) arr.remove(i);
+      return;
+    }
+    arr.insert(0, ctx.register(ctx.stream(OPEN)));
+    arr.push(ctx.register(ctx.stream(CLOSE)));
+  }
+  // parts: [{ bytes, skip }] in order; skip = pages to leave out at the front (an old cover). Returns the new PDF's bytes.
+  async function joinAndNumber(parts, L) {
+    const out = await L.PDFDocument.create();
+    for (const p of parts) {
+      const src = await L.PDFDocument.load(p.bytes, { updateMetadata: false });
+      const idx = src.getPageIndices().slice(p.skip || 0);
+      for (const pg of await out.copyPages(src, idx)) out.addPage(pg);
+    }
+    const font = await out.embedFont(L.StandardFonts.Helvetica);
+    const pages = out.getPages(), total = pages.length;
+    pages.forEach((pg, i) => {
+      prepPage(L, out, pg);
+      const text = `Page ${i + 1} of ${total}`, size = 8.5, w = font.widthOfTextAtSize(text, size);
+      pg.drawText(text, { x: (pg.getWidth() - w) / 2, y: 22, size, font, color: L.rgb(0.47, 0.47, 0.47) });
+    });
+    return out.save();
+  }
+  const pageCount = async (bytes, L) => (await L.PDFDocument.load(bytes, { updateMetadata: false })).getPageCount();
 
   /* ---- the record kept inside the PDF: a small compressed file embedded in it (PDF "attachment") ---- */
   async function deflate(str) { // bytes: "Z" + zlib data, or "R" + plain text when this browser cannot compress
@@ -412,5 +502,6 @@ function belongs(meta, e) {
     return m;
   }
 
-  root.WBThread = { normSubject, subjectKey, trim, sanitize, restyleHeaders, hashesOf, pairsOf, knownHashes, knownPairs, pageHtml, packMeta, unpackMeta, addEntry, resolveParents, personKey, parseQuoteHeader, belongs, threadKeys };
+  root.WBThread = { normSubject, subjectKey, trim, sanitize, restyleHeaders, hashesOf, pairsOf, knownHashes, knownPairs, pageHtml, packMeta, unpackMeta, addEntry, resolveParents, personKey, parseQuoteHeader, belongs, threadKeys,
+    coverHtml, entriesHtml, canAddOnTop, joinAndNumber, pageCount };
 })(typeof window !== "undefined" ? window : globalThis);

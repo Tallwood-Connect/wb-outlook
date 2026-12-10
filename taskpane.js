@@ -1,5 +1,5 @@
 /* Send to Wunderbuild: Outlook task pane. Uses the Wunderbuild public API (beta). */
-const APP_VERSION = "1.136"; // bump with every change sent to GitHub; must match data-v in taskpane.html
+const APP_VERSION = "1.137"; // bump with every change sent to GitHub; must match data-v in taskpane.html
 const DEFAULT_BASE = "https://wb-proxy.tallwood.workers.dev/api";
 // The Worker moved from wb-proxy.jason-984.workers.dev to wb-proxy.tallwood.workers.dev (2026-11-04). A saved address that still
 // uses the old one is switched over (this computer and the Outlook roaming copy that the automatic handler reads).
@@ -1328,25 +1328,37 @@ async function buildConversationPdf({ snap, subject, bodyHtml, inl, id, jobId, d
       .sort((p, q) => String(q.d.name).localeCompare(String(p.d.name))).slice(0, 3).forEach((x) => add(x.d));
     if (cands.length) diag("save", `no PDF for this subject: ${cands.length} recent PDF(s) checked in case the subject was changed`);
   }
-  let meta = null, old = null, entry = null;
-  // every candidate is downloaded and read at the same time; the first one (in order) that this email belongs to is used
+  let meta = null, old = null, entry = null, oldBytes = null;
+  // Every candidate is read at the same time; the first one (in order) that this email belongs to is used. A PDF this computer saved last
+  // (same document, same size in the folder listing) is read from the copy kept here, with no download (A4).
+  const listed = new Map((docs || []).map((d) => [d._id, d]));
+  let fromCopy = 0;
   const reads = await Promise.all(cands.slice(0, 8).map(async (d) => {
     try {
+      const ls = listed.get(d._id), c = ls && ls.size != null ? await convCacheGet(d._id) : null;
+      if (c && Array.isArray(c.sizes) && c.sizes.includes(Number(ls.size))) {
+        if (!d.name) d.name = ls.name || c.name || "";
+        fromCopy++;
+        return { d, m: JSON.parse(c.meta), bytes: c.bytes };
+      }
       const info = await api(`/documents/job/${jobId}/${d._id}/download-url`);
       if (!d.name) d.name = info.name || "";
-      const m = await T.unpackMeta(await fetchBytes(info.url), L);
-      return m ? { d, m } : null;
+      const bytes = await fetchBytes(info.url);
+      const m = await T.unpackMeta(bytes, L);
+      return m ? { d, m, bytes } : null;
     } catch (e) { // not readable: the others are tried (a remembered PDF that is gone is forgotten, so it is not asked about again)
       if (d.remembered && /returned (400|404)\b/.test(String(e && e.message))) forget(d._id);
       return null;
     }
   }));
+  if (fromCopy) diag("save", `${fromCopy} conversation PDF(s) read from the copy kept on this computer (no download)`);
   for (const r of reads) {
     if (!r) continue;
     const e = mkEntry(T.trim(bodyHtml, T.knownHashes(r.m, id), undefined, T.knownPairs(r.m, id)));
-    if (T.belongs(r.m, e)) { meta = r.m; old = r.d; entry = e; break; }
+    if (T.belongs(r.m, e)) { meta = r.m; old = r.d; entry = e; oldBytes = r.bytes; break; }
   }
   if (!entry) entry = probe; // a new conversation
+  const oldSnap = meta ? Object.assign({}, meta, { entries: meta.entries.slice() }) : null; // as it was, to decide whether this email can simply go on top
   meta = T.addEntry(meta, subject, entry);
   // The Worker accepts a page up to 8 MB. As a conversation grows, the pictures of the OLDEST emails are dropped from the PDF first (their original
   // .eml files still have them); if even that is not enough, this email starts a fresh PDF for the conversation instead of failing.
@@ -1363,8 +1375,62 @@ async function buildConversationPdf({ snap, subject, bodyHtml, inl, id, jobId, d
     if (tooBig(meta)) throw new Error("the email is too large to keep in a conversation PDF");
     diag("save", continued ? "conversation PDF was full: this email starts a new PDF for the conversation" : `conversation PDF was getting too large: pictures of ${dropped} older email(s) were left out of it`);
   }
+  const keys = [...meta.entries.flatMap(T.threadKeys), ...meta.entries.map((x) => x.convId ? "conv:" + x.convId : "").filter(Boolean)];
+  // A cover (header and list of messages) plus the messages, joined and numbered here. When this email is simply the next reply at the end
+  // of a straight thread, only it is drawn and its pages go on top of the pages already drawn (A5); otherwise everything is drawn again.
+  if (T.joinAndNumber && !layout2Off) {
+    try {
+      const add = !!(oldSnap && oldBytes && old && !continued && !dropped && oldBytes.length < 25 * 1048576 && T.canAddOnTop(oldSnap, meta, entry.id));
+      const bodyHtml2 = add ? T.entriesHtml({ v: 1, subject: meta.subject, entries: [entry] }, {}) : T.entriesHtml(meta, {});
+      const [cv, bd] = await Promise.all([renderPart(T.coverHtml(meta, { topLink })), renderPart(bodyHtml2)]);
+      if (!cv.off || !bd.off) { layout2Off = true; throw new Error("the PDF service on the Worker does not leave page numbers out yet"); }
+      meta.layout = 2; meta.coverPages = await T.pageCount(cv.bytes, L); meta.inc = add ? (oldSnap.inc || 0) + 1 : 0;
+      const parts = [{ bytes: cv.bytes }, { bytes: bd.bytes }];
+      if (add) parts.push({ bytes: oldBytes, skip: oldSnap.coverPages });
+      const bytes = await T.packMeta(await T.joinAndNumber(parts, L), meta, L);
+      diag("save", add ? `conversation PDF: only the new email was drawn and put on top (${meta.inc} in a row)` : "conversation PDF: drawn in full (cover and messages)");
+      return { bytes, old, count: meta.entries.length, keys, continued, meta };
+    } catch (e) { diag("save", `conversation PDF in parts not used: ${e && e.message}; drawn as one page instead`); }
+  }
+  delete meta.layout; delete meta.coverPages; delete meta.inc; // the older single-page layout: the next save draws it afresh
   const page = T.pageHtml(meta, { topLink });
-  return { bytes: await T.packMeta(await renderPdf(page), meta, L), old, count: meta.entries.length, keys: [...meta.entries.flatMap(T.threadKeys), ...meta.entries.map((x) => x.convId ? "conv:" + x.convId : "").filter(Boolean)], continued };
+  return { bytes: await T.packMeta(await renderPdf(page), meta, L), old, count: meta.entries.length, keys, continued, meta };
+}
+let layout2Off = false; // the Worker did not confirm it left the page numbers out (an older Worker): until the panel reopens, the one-page layout is used
+// One part of a conversation PDF, drawn by the Worker without page numbers ({footer:false}); off = the Worker confirmed it.
+async function renderPart(html) {
+  const b = base();
+  if (/\/\/api\.wunderbuild\.com/i.test(b)) throw new Error("no Worker proxy in the API base URL");
+  const res = await fetch(b.replace(/\/api$/, "") + "/pdf", { method: "POST", signal: AbortSignal.timeout(60000),
+    headers: { "x-api-key": $("key").value.trim(), "Content-Type": "application/json" }, body: JSON.stringify({ html, footer: false }) });
+  if (!res.ok) throw new Error((await res.text()).slice(0, 160) || `status ${res.status}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (String.fromCharCode(...bytes.slice(0, 4)) !== "%PDF") throw new Error("the reply was not a PDF");
+  return { bytes, off: res.headers.get("x-wb-footer") === "off" };
+}
+
+// A4: the last conversation PDFs this computer saved (bytes and record), kept in the browser's IndexedDB so the next email in the thread
+// needs no download. Keyed by the Wunderbuild document id; used only when the folder listing shows the same document with the same size.
+const CC_IDS = "wb_cc_ids", CC_MAX = 20;
+let ccDb = null;
+function ccOpen() {
+  if (!ccDb) ccDb = new Promise((ok, no) => { try { const r = indexedDB.open("wb_conv_cache", 1); r.onupgradeneeded = () => r.result.createObjectStore("pdf"); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); } catch (e) { no(e); } });
+  ccDb.catch(() => { ccDb = null; });
+  return ccDb;
+}
+async function convCacheGet(id) {
+  try { const db = await ccOpen(); return await new Promise((ok) => { const q = db.transaction("pdf").objectStore("pdf").get(id); q.onsuccess = () => ok(q.result || null); q.onerror = () => ok(null); }); }
+  catch { return null; }
+}
+async function convCachePut(id, value) {
+  try {
+    const db = await ccOpen();
+    let ids = []; try { ids = JSON.parse(store.get(CC_IDS) || "[]"); } catch { ids = []; }
+    ids = [id, ...ids.filter((x) => x !== id)];
+    const drop = ids.slice(CC_MAX); ids = ids.slice(0, CC_MAX);
+    await new Promise((ok) => { const tx = db.transaction("pdf", "readwrite"), st = tx.objectStore("pdf"); st.put(value, id); for (const x of drop) st.delete(x); tx.oncomplete = ok; tx.onerror = ok; tx.onabort = ok; });
+    store.set(CC_IDS, JSON.stringify(ids));
+  } catch { /* only a head start for the next save */ }
 }
 
 async function renderPdf(html) {
@@ -1865,6 +1931,7 @@ async function replaceFile(jobId, docId, name, type, bytes) {
   return Object.assign({}, doc, { _id: doc._id || docId });
 }
 const INPLACE_KEY = "wb_inplace", FOLDERDOC_KEY = "wb_folderdocs";
+const EARLY_KEY = "wb_earlypdf", EARLY_EST = 250000; // "0" = this computer's storage refused an early PDF entry; the size given before the PDF is drawn
 // Finds (or creates) a sub-folder called "Outlook Files" inside parentId (or the job root when empty).
 // A folder list fetched a moment ago answers "yes, it is there" without another request; "not there" is always checked.
 async function findOutlookFolderId(parentId, jobId = job._id) {
@@ -1893,6 +1960,7 @@ async function ensureOutlookFolder(parentId, jobId = job._id) {
 $("clearCache").addEventListener("click", () => {
   jobsCache = null; jobsAt = 0;
   purge((k) => k === JOBS_KEY || k === "wb_job" || k.startsWith("wb_ftree_") || k.startsWith("wb_sent_") || k.startsWith(SAVED_PREFIX) || k.startsWith(EML_PREFIX) || k.startsWith(CONV_PREFIX) || k.startsWith(CPDF_PREFIX));
+  store.remove(CC_IDS); ccDb = null; try { indexedDB.deleteDatabase("wb_conv_cache"); } catch { /* none kept */ } // the conversation PDF copies too
   $("clearNote").textContent = "Saved job list and conversation history cleared.";
 });
 // Set-up helper: reads the folder list of every job once and keeps it on this computer, so later jobs open at once.
@@ -1994,6 +2062,7 @@ $("send").addEventListener("click", async () => {
   let emailLock = null; // held while this one email is being saved
   let filed = false, attP = null; const attDocs = []; // attachments uploaded early (see startAtts) and whether the rest of the save went through
   let newPdfOk = false, newEmlOk = false, emlDoc = null, pdfDoc = null, emlJob = null; // the .eml is saved while the PDF is drawn (taken back if the save then fails)
+  let earlyPdf = null; // the PDF's document entry, made early (taken back if the save stops before the PDF is in it)
   try {
     const baseName = cleanName($("name").value).trim().replace(/\.(eml|pdf|msg)$/i, "");
     if (corrMissing && job) { setStatus("Creating Correspondence folder…", "busy"); await createCorrespondence(job); }
@@ -2120,6 +2189,19 @@ $("send").addEventListener("click", async () => {
         newEmlOk = true;
       } catch (e) { problems.push(`original email not saved (${e.message})`); }
     })() : Promise.resolve();
+    // A2: the PDF's document entry is made in Wunderbuild now too (that request alone has taken up to 3 s), and the file is sent to it once
+    // drawn. Its size is not known yet, so an estimate is given and corrected afterwards. If the storage refuses the early entry, it is
+    // removed, a normal upload follows, and this computer stops making early entries.
+    const earlyPdfP = needPdf && store.get(EARLY_KEY) !== "0" && store.get(INPLACE_KEY) !== "1" ? (async () => {
+      try {
+        const d = await api(`/documents/job/${jobAtSend._id}`, { method: "POST", body: JSON.stringify({ name: pdfName, type: "application/pdf", size: EARLY_EST, ...(folderId ? { folderId } : {}) }) });
+        if (!d || !d._id) return null;
+        earlyPdf = Object.assign(d, { wbJob: jobAtSend._id });
+        if (!d.uploadUrl) { await removeOrJot(jobAtSend._id, d._id); earlyPdf = null; }
+        return earlyPdf;
+      } catch { return null; }
+    })() : Promise.resolve(null);
+    let pdfSizes = [], convMeta = null; // sizes Wunderbuild may list for the new PDF, and its conversation record (for the copy kept here)
     const fixName = async () => { // Wunderbuild adds " (1)" when a name is already taken: once the earlier copy is gone the new PDF takes its name
       if (!pdfDoc || !pdfDoc._id) return;
       try {
@@ -2138,7 +2220,7 @@ $("send").addEventListener("click", async () => {
       try {
         setStatus("Adding this email to its conversation PDF…", "busy");
         const r = await buildConversationPdf({ snap, subject, bodyHtml, inl, id, jobId: jobAtSend._id, docs: nameDocs, outlookFolderId, emlName, topLink: wbLink(jobAtSend._id, folderId), exactPics, emlBytes: snap.compose ? null : eml });
-        pdf = r.bytes; convOld = r.old; convUsed = true; convKeys = r.keys;
+        pdf = r.bytes; convOld = r.old; convUsed = true; convKeys = r.keys; convMeta = r.meta;
         if (r.old && r.old.name) pdfName = r.old.name; // the conversation PDF keeps its name
         diag("save", `conversation PDF: ${r.count} message(s)${r.old ? ", replacing the earlier one" : ", new"}`);
       } catch (e) {
@@ -2166,8 +2248,22 @@ $("send").addEventListener("click", async () => {
           return;
         } catch (e) { diag("save", `replacing in place failed (${e.message}); the old PDF is left as it was and a new file is saved instead`); }
       }
+      const early = await earlyPdfP;
+      if (early) {
+        try {
+          await storagePut(early.uploadUrl, "application/pdf", pdf, pdfName);
+          pdfDoc = early; newPdfOk = true; pdfSizes = [EARLY_EST, pdf.length];
+          api(`/documents/job/${jobAtSend._id}/${early._id}`, { method: "PUT", body: JSON.stringify({ size: pdf.length }), low: true }) // the real size, in the background
+            .then(() => diag("save", "PDF saved to its early entry; size corrected")).catch((e) => diag("save", `PDF saved to its early entry; size not corrected (${e.message})`));
+          return;
+        } catch (e) {
+          store.set(EARLY_KEY, "0");
+          diag("save", `the early PDF entry was refused by the storage (${e.message}); a normal upload is used from now on on this computer`);
+          await removeOrJot(jobAtSend._id, early._id); earlyPdf = null;
+        }
+      }
       pdfDoc = await uploadFile(pdfName, "application/pdf", pdf, folderId, jobAtSend._id);
-      newPdfOk = true;
+      newPdfOk = true; pdfSizes = [pdf.length];
     })() : Promise.resolve();
     if (needPdf || needEml) setStatus(`Saving ${needPdf && needEml ? "PDF and original email" : needPdf ? "PDF" : "original email"}…`, "busy");
     const [pdfDone] = await Promise.allSettled([pdfJob, emlJob]);
@@ -2180,7 +2276,10 @@ $("send").addEventListener("click", async () => {
       const removed = pdfDoc ? await removeOrJot(jobAtSend._id, pdfDoc._id) : true;
       throw new Error(`Nothing was saved because the original email could not be filed (${problems[problems.length - 1] || "unknown problem"}).${removed ? "" : " A stray PDF could not be taken back just now; it will be removed automatically the next time you save to this job."} Please try again.`);
     }
-    if (convUsed && newPdfOk && pdfDoc) rememberConvPdf(convKeys, jobAtSend._id, pdfDoc._id);
+    if (convUsed && newPdfOk && pdfDoc) {
+      rememberConvPdf(convKeys, jobAtSend._id, pdfDoc._id);
+      if (convMeta) convCachePut(pdfDoc._id, { meta: JSON.stringify(convMeta), bytes: pdf, sizes: [...new Set([...pdfSizes, Number(pdfDoc.size)].filter((n) => n > 0))], name: pdfName, at: Date.now() });
+    }
     // The updated conversation PDF is in, so the earlier version of it goes and the new one takes its name. For a received email this
     // happens after "Saved" is shown (the person has nothing to wait for); a draft does it first, because sending closes the panel.
     const tidyConv = async () => {
@@ -2265,6 +2364,7 @@ $("send").addEventListener("click", async () => {
       try { await emlJob; } catch { /* reported already */ }
       if (emlDoc) { await removeOrJot(emlDoc.wbJob, emlDoc._id); emlDoc = null; }
     }
+    if (earlyPdf && !newPdfOk) { await removeOrJot(earlyPdf.wbJob, earlyPdf._id); earlyPdf = null; } // an empty early entry is never left behind
     if (attP && !filed) { // the PDF or original email failed: the attachments saved ahead of them are taken back, so a retry does not save them twice
       try { await attP; } catch { /* ignore */ }
       for (const x of attDocs) { if (x.d) await removeOrJot(x.j, x.d); x.cb.checked = true; }

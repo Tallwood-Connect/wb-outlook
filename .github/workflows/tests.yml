@@ -15,6 +15,8 @@ jobs:
         run: node tests/modules.test.js
       - name: Send-time prompt rules
         run: node tests/launchevent.test.js
+      - name: Conversation PDF in parts (cover, messages, page numbers)
+        run: node tests/convparts.test.js
       - name: Shared thread ids and recent jobs
         run: node tests/sharedlists.test.js
       - name: Auto subject does not double job details
