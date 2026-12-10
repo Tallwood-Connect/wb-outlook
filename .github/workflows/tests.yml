@@ -15,6 +15,8 @@ jobs:
         run: node tests/modules.test.js
       - name: Send-time prompt rules
         run: node tests/launchevent.test.js
+      - name: Auto subject does not double job details
+        run: node tests/subjectprefix.test.js
       - name: Archicad review email handler (new email)
         run: node tests/newmessage.test.js
       - name: Manifest version shown in the panel and hover text

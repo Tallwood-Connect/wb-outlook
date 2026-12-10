@@ -1,5 +1,5 @@
 /* Send to Wunderbuild: Outlook task pane. Uses the Wunderbuild public API (beta). */
-const APP_VERSION = "1.131"; // bump with every change sent to GitHub; must match data-v in taskpane.html
+const APP_VERSION = "1.132"; // bump with every change sent to GitHub; must match data-v in taskpane.html
 const DEFAULT_BASE = "https://wb-proxy.tallwood.workers.dev/api";
 // The Worker moved from wb-proxy.jason-984.workers.dev to wb-proxy.tallwood.workers.dev (2026-11-04). A saved address that still
 // uses the old one is switched over (this computer and the Outlook roaming copy that the automatic handler reads).
@@ -270,9 +270,10 @@ let appliedPrefix = ""; // the text this add-in last put at the start of the sub
 function subjectPrefixOn() { return isCompose() && $("subjPrefix").checked; }
 // Which job details go in the subject (Settings): kept on this computer.
 function subjOpts() { return { num: store.get("wb_sj_num") !== "0", name: store.get("wb_sj_name") !== "0", addr: store.get("wb_sj_addr") === "1" }; }
+const subjectJobName = (j) => String((j && j.name) || "").replace(/\s*[-–]\s*D\s*$/i, "").trim(); // the job name as used in subjects: drops a trailing "- D"
 function buildPrefix(j) { // e.g. "[J-01067 - Smith - 12 Example Street]": square brackets, hyphens between the chosen details
   const o = subjOpts();
-  const name = String(j.name || "").replace(/\s*[-–]\s*D\s*$/i, "").trim(); // drops a trailing "- D"
+  const name = subjectJobName(j);
   const parts = [o.num && fullJobNo(j), o.name && name, o.addr && String(j.address || "").replace(/\s+/g, " ").trim()].filter(Boolean);
   return parts.length ? `[${parts.join(" - ")}]` : "";
 }
@@ -287,8 +288,9 @@ function hasJobPrefix(subject, j) {
   if (!b || !j) return false;
   const bn = b[1].match(/J-?\s?0*(\d+)(?!\d)/i);
   if (bn) return !isNaN(want) && parseInt(bn[1], 10) === want;
-  const inner = norm(b[1]), nm = norm(j.name), ad = norm(j.address);
-  return !!inner && ((!!nm && inner.includes(nm)) || (!!ad && inner.includes(ad)));
+  // the name is compared as written in subjects (without a trailing "- D"), so "[Zoller - 162 Geographe Bay Road]" matches the job "Zoller - D"
+  const inner = norm(b[1]), nm = norm(subjectJobName(j)), nmFull = norm(j.name), ad = norm(j.address);
+  return !!inner && ((!!nm && inner.includes(nm)) || (!!nmFull && inner.includes(nmFull)) || (!!ad && inner.includes(ad)));
 }
 const BRACKET_LEAD = /^\[([^\]]*)\]\s*/;
 const JOB_LEAD = /^J-?\d{4,}(?:\s*[-–]\s*|\s+)((?:(?!\s[-–]\s).)*?)(?:\s+[-–]\s+|\s*$)/i; // keep in step with JOB_LEAD in thread.js
