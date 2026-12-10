@@ -1,5 +1,5 @@
 /* Send to Wunderbuild: Outlook task pane. Uses the Wunderbuild public API (beta). */
-const APP_VERSION = "1.133"; // bump with every change sent to GitHub; must match data-v in taskpane.html
+const APP_VERSION = "1.134"; // bump with every change sent to GitHub; must match data-v in taskpane.html
 const DEFAULT_BASE = "https://wb-proxy.tallwood.workers.dev/api";
 // The Worker moved from wb-proxy.jason-984.workers.dev to wb-proxy.tallwood.workers.dev (2026-11-04). A saved address that still
 // uses the old one is switched over (this computer and the Outlook roaming copy that the automatic handler reads).
@@ -299,12 +299,19 @@ function splitSubject(subject) { // { lead: "Re: ", rest: the subject without th
   let t = subject || "", lead = "";
   const l = LEAD_RE.exec(t);
   if (l) { lead = l[1]; t = t.slice(lead.length); }
-  if (appliedPrefix && t.startsWith(appliedPrefix)) return { lead, rest: t.slice(appliedPrefix.length).replace(/^[\s:\-–]+/, "") };
-  // also recognise details added earlier (e.g. before the panel was reopened, or in an email being replied to or forwarded): "J-01067 - Name (#12 Street, SUBURB) - "
-  const b = BRACKET_LEAD.exec(t); // "[J-01041 - Name] " (the layout used since v1.70)
-  if (b && (/J-?\s?0*\d{4,}/i.test(b[1]) || (job && hasJobPrefix(t, job)))) return { lead, rest: t.slice(b[0].length) };
-  const m = JOB_LEAD.exec(t); // older layouts: job details in front, with or without an address
-  return { lead, rest: m ? t.slice(m[0].length) : t };
+  // Take off EVERY copy of job details at the front (an email replied to more than once, or one already doubled, can carry two):
+  // what this add-in put there; "[J-01041 - Name] " (since v1.70) or a bracket naming this job, also from an email being
+  // replied to or forwarded; and older layouts "J-01067 - Name (#12 Street, SUBURB) - ".
+  for (let i = 0; i < 5; i++) {
+    let next = t;
+    const b = BRACKET_LEAD.exec(t);
+    if (appliedPrefix && t.startsWith(appliedPrefix)) next = t.slice(appliedPrefix.length).replace(/^[\s:\-–]+/, "");
+    else if (b && (/J-?\s?0*\d{4,}/i.test(b[1]) || (job && hasJobPrefix(t, job)))) next = t.slice(b[0].length);
+    else { const m = JOB_LEAD.exec(t); if (m) next = t.slice(m[0].length); }
+    if (next === t) break;
+    t = next;
+  }
+  return { lead, rest: t };
 }
 function stripPrefix(subject) { const p = splitSubject(subject); return p.lead + p.rest; } // keeps any "Re: " in front
 let subjRun = 0, subjBusy = false;
@@ -316,9 +323,8 @@ async function applySubjectPrefix(remove, force) {
     const it = Office.context.mailbox.item;
     const now = await asyncVal((cb) => it.subject.getAsync(cb));
     if (run !== subjRun || now == null) return;
-    // this job's details are already there (e.g. replying to an email that has them): leave it exactly as it is,
-    // unless a Settings switch was just changed (force): then the details are rewritten the new way, even when they came with a reply or forward
-    if (!remove && !force && job && hasJobPrefix(now, job)) { appliedPrefix = ""; return; }
+    // Job details already in the subject (a reply or forward, or added earlier) are always rewritten to match the
+    // Settings switches, and never doubled: every copy at the front is taken off and one is put back.
     const { lead, rest } = splitSubject(now); // a "Re: " / "Fwd: " in front is kept; another job's details are replaced, never doubled
     const prefix = remove || !job ? "" : buildPrefix(job);
     const next = prefix ? `${lead}${prefix} ${rest}` : lead + rest; // e.g. "[J-01041 - Hann] " then the person's own words
