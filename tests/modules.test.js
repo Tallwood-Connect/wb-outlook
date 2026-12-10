@@ -15,6 +15,14 @@ check(`taskpane.html data-v is ${v}`, new RegExp(`data-v="${v.replace(/\./g, "\\
 const stale = [...html.matchAll(/\?v=([0-9.]+)/g)].map((m) => m[1]).filter((x) => x !== v);
 check("every ?v= in taskpane.html equals the panel version", stale.length === 0, stale.join(","));
 
+// the automatic script: the manifest points at launchevent.html with no version (since 1.0.0.21), so the page's own ?v= must follow the script
+{
+  const le = /WB_LE_VERSION = "([^"]+)"/.exec(fs.readFileSync(path.join(root, "launchevent.js"), "utf8"))[1];
+  const leHtml = fs.readFileSync(path.join(root, "launchevent.html"), "utf8");
+  check(`launchevent.html loads launchevent.js?v=${le}`, leHtml.includes(`launchevent.js?v=${le}"`));
+  const man = fs.readFileSync(path.join(root, "manifest.xml"), "utf8");
+  check("manifest.xml points at the launch-event files without a version", /wb-outlook\/launchevent\.html"/.test(man) && /wb-outlook\/launchevent\.js"/.test(man) && !/launchevent\.(html|js)\?/.test(man));
+}
 const g = globalThis;
 new vm.Script(fs.readFileSync(path.join(root, "thread.js"), "utf8")).runInThisContext();
 const T = g.WBThread;

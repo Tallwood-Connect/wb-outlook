@@ -6,7 +6,7 @@
       "#wb-<code>", it fills that email in (recipients, subject, message above the Outlook signature, the
       published files attached from Wunderbuild). Every other new email is left untouched.
    Messages starting with [WB] go to the browser console, to help find problems. */
-const WB_LE_VERSION = "1.31";
+const WB_LE_VERSION = "1.32";
 // Every line goes to the console and also to a short trail in browser storage ("wb_le_log", last 40 lines) that the task pane's
 // Troubleshooter shows. It holds no subjects, addresses or keys. Where this script has no browser storage (classic Outlook) only the console is used.
 const wbLog = (m) => {
@@ -141,11 +141,23 @@ async function wbWaitForSignature(item) {
     await wbSleep(250);
   }
 }
+// A storage site that refused the browser is not tried directly again for a week (the same note the task pane keeps, "wb_workerhosts").
+function wbDirectRefused(host) { try { const m = JSON.parse(localStorage.getItem("wb_workerhosts") || "{}"); return !!m[host] && Date.now() - m[host] < 7 * 864e5; } catch (e) { return false; } }
+function wbMarkRefused(host) { try { const m = JSON.parse(localStorage.getItem("wb_workerhosts") || "{}"); m[host] = Date.now(); localStorage.setItem("wb_workerhosts", JSON.stringify(m)); } catch (e) { /* no storage here */ } }
 async function wbFetchBytes(root, key, url) {
-  let res;
-  try { res = await fetch(url); } catch (e) { res = await fetch(root + "/download", { headers: { "x-api-key": key, "x-download-url": url } }); }
+  let res, host = "";
+  try { host = new URL(url).host; } catch (e) { host = ""; }
+  if (host && !wbDirectRefused(host)) { try { res = await fetch(url); } catch (e) { wbMarkRefused(host); } }
+  if (!res) res = await fetch(root + "/download", { headers: { "x-api-key": key, "x-download-url": url } });
   if (!res.ok) throw new Error(`download failed (${res.status})`);
   return new Uint8Array(await res.arrayBuffer());
+}
+// New Outlook does not show the info bar on these drafts, so a failure is also written as one line at the top of the email itself.
+async function wbBodyNote(item, text) {
+  const safe = String(text).replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c])).slice(0, 300);
+  try {
+    await wbCall((cb) => item.body.prependAsync(`<p style="color:#a00;font:12px Arial,Helvetica,sans-serif;border:1px solid #a00;padding:4px 6px">${safe} (Delete this line before sending.)</p>`, { coercionType: Office.CoercionType.Html }, cb));
+  } catch (e) { wbLog(`could not add the note to the email: ${e && e.message}`); }
 }
 
 function onNewMessageComposeHandler(event) {
@@ -179,6 +191,7 @@ function onNewMessageComposeHandler(event) {
     const key = (wbSetting("wb_key") || "").trim();
     if (!base || !key) {
       wbNote(item, "Publish to Wunderbuild: open the Wunderbuild add-in once so it can fill in these emails.", true);
+      await wbBodyNote(item, "Publish to Wunderbuild could not fill in this email: open the Send to Wunderbuild add-in once in this Outlook, then publish again.");
       return done("no API settings");
     }
     const root = base.replace(/\/api$/, "");
@@ -192,21 +205,38 @@ function onNewMessageComposeHandler(event) {
     if (Array.isArray(mail.to) && mail.to.length) await wbCall((cb) => item.to.setAsync(mail.to, cb));
     await wbWaitForSignature(item);
     await wbCall((cb) => item.body.prependAsync(mail.html || "", { coercionType: Office.CoercionType.Html }, cb));
+    // The files are fetched three at a time, then attached one by one in their own order (Outlook is asked one thing at a time).
+    const files = Array.isArray(mail.files) ? mail.files : [];
+    const got = new Array(files.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < files.length) {
+        const i = next++, f = files[i];
+        try {
+          const info = await (await fetch(`${base}/documents/job/${f.job}/${f.doc}/download-url`,
+            { headers: { "x-api-key": key, "Content-Type": "application/json" } })).json();
+          const bytes = await wbFetchBytes(root, key, info.url);
+          if (bytes.length > WB_MAX_ATTACH) throw new Error("too large to attach");
+          got[i] = { name: f.name || info.name, b64: wbB64(bytes) };
+        } catch (e) { got[i] = { name: f.name, err: e.message }; }
+      }
+    };
+    const t0 = Date.now();
+    await Promise.all(Array.from({ length: Math.min(3, files.length) }, worker));
     const failed = [];
-    for (const f of Array.isArray(mail.files) ? mail.files : []) {
-      try {
-        const info = await (await fetch(`${base}/documents/job/${f.job}/${f.doc}/download-url`,
-          { headers: { "x-api-key": key, "Content-Type": "application/json" } })).json();
-        const bytes = await wbFetchBytes(root, key, info.url);
-        if (bytes.length > WB_MAX_ATTACH) throw new Error("too large to attach");
-        await wbCall((cb) => item.addFileAttachmentFromBase64Async(wbB64(bytes), f.name || info.name, { isInline: false }, cb));
-      } catch (e) { failed.push(`${f.name}: ${e.message}`); }
+    for (const g of got) {
+      if (g.err) { failed.push(`${g.name}: ${g.err}`); continue; }
+      try { await wbCall((cb) => item.addFileAttachmentFromBase64Async(g.b64, g.name, { isInline: false }, cb)); }
+      catch (e) { failed.push(`${g.name}: ${e.message}`); }
     }
+    if (files.length) wbLog(`${files.length - failed.length} of ${files.length} file(s) attached in ${Date.now() - t0} ms`);
     wbNote(item, failed.length ? `Not attached: ${failed.join("; ")}` :
       "Prepared by Publish to Wunderbuild. Check it, then Send.", failed.length > 0);
+    if (failed.length) await wbBodyNote(item, `Publish to Wunderbuild could not attach: ${failed.join("; ")}.`);
     done(failed.length ? "filled in, some files not attached" : "filled in");
-  })().catch((e) => {
+  })().catch(async (e) => {
     wbNote(item, `Publish to Wunderbuild couldn't fill in this email: ${e && e.message}`, true);
+    await wbBodyNote(item, `Publish to Wunderbuild could not fill in this email (${e && e.message}). Archicad opens its own copy if the add-in did not collect it; otherwise publish again.`);
     done(`error: ${e && e.message}`);
   });
 }

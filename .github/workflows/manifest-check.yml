@@ -32,8 +32,11 @@ jobs:
           grep -q "| $ver | .*$hash" MANIFEST-VERSIONS.md || { echo "::error::MANIFEST-VERSIONS.md has no row for version $ver with this hash"; fail=1; }
           # Archicad hand-over and permission rules (see claude/Integration Contracts.md)
           grep -q 'LaunchEvent Type="OnNewMessageCompose" FunctionName="onNewMessageComposeHandler"' manifest.xml || { echo "::error::OnNewMessageCompose launch event missing"; fail=1; }
-          grep -q 'launchevent.html?v=1.31' manifest.xml || { echo "::error::launchevent.html ?v=1.31 URL missing"; fail=1; }
-          grep -q 'launchevent.js?v=1.31' manifest.xml || { echo "::error::launchevent.js ?v=1.31 URL missing"; fail=1; }
+          # Since 1.0.0.21 the script addresses carry no version, so script changes ship with "push beta to live" like the panel
+          # (Jason's decision, 10 Dec 2026). launchevent.html loads launchevent.js?v=<its version>, which tests/modules.test.js keeps in step.
+          grep -q 'wb-outlook/launchevent.html"' manifest.xml || { echo "::error::launchevent.html URL (no version) missing"; fail=1; }
+          grep -q 'wb-outlook/launchevent.js"' manifest.xml || { echo "::error::launchevent.js URL (no version) missing"; fail=1; }
+          if grep -q 'launchevent\.\(html\|js\)?' manifest.xml; then echo "::error::launch-event URLs must not carry ?v= any more"; fail=1; fi
           grep -q '<Permissions>ReadWriteItem</Permissions>' manifest.xml || { echo "::error::Permissions changed from ReadWriteItem (needs Jason's written approval)"; fail=1; }
           grep -q '<Id>aabbef90-b8c4-49fb-81d6-4b3f273b47e3</Id>' manifest.xml || { echo "::error::add-in Id changed (it must never change)"; fail=1; }
           exit $fail

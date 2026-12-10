@@ -1,4 +1,4 @@
 Send to Wunderbuild manifest.xml
-Manifest version: 1.0.0.20
-Issued: 21 Nov 2026
-SHA-256: 8f7285ff46f02eca175e3a3bb81ff963de528c8e4fa7fc1ca44885f55b8e04f4
+Manifest version: 1.0.0.21
+Issued: 10 Dec 2026
+SHA-256: 4418a14af4e67d2c91b00a461606b8b06f4193971764bea58b48bd7c83f5a53c

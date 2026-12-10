@@ -1,5 +1,5 @@
 /* Send to Wunderbuild: Outlook task pane. Uses the Wunderbuild public API (beta). */
-const APP_VERSION = "1.137"; // bump with every change sent to GitHub; must match data-v in taskpane.html
+const APP_VERSION = "1.138"; // bump with every change sent to GitHub; must match data-v in taskpane.html
 const DEFAULT_BASE = "https://wb-proxy.tallwood.workers.dev/api";
 // The Worker moved from wb-proxy.jason-984.workers.dev to wb-proxy.tallwood.workers.dev (2026-11-04). A saved address that still
 // uses the old one is switched over (this computer and the Outlook roaming copy that the automatic handler reads).
@@ -2906,7 +2906,7 @@ function applyMode() {
 }
 
 // The newest manifest in this repo (manifest.xml, or manifest-dev.xml on the dev copy). The installed one is shown in the button's hover text; tests/manifestver.test.js keeps this in step with the files.
-const MANIFEST_VERSION = /\/dev\//.test(location.pathname) ? "1.0.0.7" : "1.0.0.20";
+const MANIFEST_VERSION = /\/dev\//.test(location.pathname) ? "1.0.0.7" : "1.0.0.21";
 Office.onReady(async () => {
   const ver = $("ver");
   ver.textContent = `v${APP_VERSION} · ${/\/dev\//.test(location.pathname) ? "dev manifest" : "latest manifest"} ${MANIFEST_VERSION}` + (ver.dataset.v === APP_VERSION ? "" : ` (taskpane.html is v${ver.dataset.v}, files out of sync)`);
