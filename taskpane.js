@@ -1,5 +1,5 @@
 /* Send to Wunderbuild: Outlook task pane. Uses the Wunderbuild public API (beta). */
-const APP_VERSION = "1.134"; // bump with every change sent to GitHub; must match data-v in taskpane.html
+const APP_VERSION = "1.135"; // bump with every change sent to GitHub; must match data-v in taskpane.html
 const DEFAULT_BASE = "https://wb-proxy.tallwood.workers.dev/api";
 // The Worker moved from wb-proxy.jason-984.workers.dev to wb-proxy.tallwood.workers.dev (2026-11-04). A saved address that still
 // uses the old one is switched over (this computer and the Outlook roaming copy that the automatic handler reads).
@@ -80,6 +80,7 @@ function refreshSend() {
   $("savedNote").textContent = filed ? (savedAt ? `${repliedOnly ? "Reply saved" : "Saved"} to Wunderbuild on ${fmtSaved(savedAt)}${savedBy ? ` by ${savedBy}` : ""}` : "Already saved to Wunderbuild") : "";
   $("attOnlyBtn").hidden = !(filed && !attOpen && currentAtts.length > 0);
   $("resaveBtn").hidden = !(filed && !!job); $("resaveBtn").disabled = sending;
+  $("openWbBtn").hidden = !(filed && !!job);
 }
 
 // Wunderbuild limits how fast requests can be made, so at most 4 run at once, and a "429 Too Many Requests" reply
@@ -250,11 +251,11 @@ $("q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout
 
 // The full job number as Wunderbuild shows it, e.g. J-01053
 const fullJobNo = (j) => (j && j.jobNumber ? "J-" + String(j.jobNumber).replace(/\D/g, "").padStart(5, "0") : "");
-function renderJobList(jobs) {
+function renderJobList(jobs, keepOrder) { // keepOrder: suggestions already in order of likelihood (recent jobs, people)
   const list = $("jobs");
   list.textContent = "";
   const byName = (a, b) => String(a.name || "").localeCompare(String(b.name || ""), undefined, { numeric: true, sensitivity: "base" });
-  for (const j of [...jobs].sort(byName)) {
+  for (const j of keepOrder ? jobs : [...jobs].sort(byName)) {
     const li = document.createElement("li");
     const b = document.createElement("button");
     b.type = "button";
@@ -480,6 +481,21 @@ function suggestJobsByPeople(snap, jobs) {
   const byId = new Map((jobs || []).map((j) => [j._id, j]));
   return [...score.entries()].sort((x, y) => y[1] - x[1]).map(([j]) => byId.get(j)).filter(Boolean).slice(0, 3);
 }
+// The last five jobs saved to from this computer, offered as one-click choices when the subject matches nothing.
+const RECENT_KEY = "wb_recent_jobs";
+function rememberRecentJob(j) {
+  try {
+    const prev = JSON.parse(store.get(RECENT_KEY) || "[]").filter((x) => x && x._id !== j._id);
+    store.set(RECENT_KEY, JSON.stringify([{ _id: j._id, name: j.name, jobNumber: j.jobNumber, address: j.address, at: Date.now() }, ...prev].slice(0, 5)));
+  } catch { /* a convenience only */ }
+}
+function recentJobs(jobs) { // newest first; the current details from the job list where it has them
+  try {
+    const byId = new Map((jobs || []).map((j) => [j._id, j]));
+    return JSON.parse(store.get(RECENT_KEY) || "[]").map((x) => byId.get(x._id) || (jobs && jobs.length ? null : x)).filter(Boolean);
+  } catch { return []; }
+}
+function renderJobListAsIs(jobs) { renderJobList(jobs, true); }
 let matchRun = 0;
 let jobAuto = false; // true while the chosen job was filled in from the subject (so a changed subject may replace it)
 async function autoMatch() {
@@ -496,7 +512,9 @@ async function autoMatch() {
     const m = matchJobs(item.subject, jobs);
     if (!m.length) {
       const people = suggestJobsByPeople(item, jobs);
-      if (people.length) { renderJobList(people); note.textContent = "No job matched the subject. Jobs you saved before for the people on this email (pick one):"; }
+      const recent = recentJobs(jobs).filter((j) => !people.some((p) => p._id === j._id));
+      if (people.length) { renderJobListAsIs([...people, ...recent].slice(0, 6)); note.textContent = `No job matched the subject. Jobs you saved before for the people on this email${recent.length ? ", then your recent jobs" : ""} (pick one):`; }
+      else if (recent.length) { renderJobListAsIs(recent); note.textContent = "No job matched this subject. Your recent jobs (pick one), or search above:"; }
       else note.textContent = "No job matched this subject. Search for the job above.";
       return;
     }
@@ -794,7 +812,7 @@ const sizeText = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Ma
 // Folders with names like Archive, Archived or Superseded are left out, so old versions are not attached by mistake.
 const isArchiveName = (n) => /archiv|supersed|supercede|obsolete/i.test(String(n || ""));
 let treeCache = null; // { jobId, root, promise }
-const TREE_KEY = (id) => "wb_ftree_" + id, TREE_FRESH = 15 * 60 * 1000, TREE_MAX_AGE = 30 * 864e5; // used at once for 30 days; refreshed quietly in the background when older than 15 minutes
+const TREE_KEY = (id) => "wb_ftree_" + id, TREE_FRESH = 60 * 60 * 1000, TREE_MAX_AGE = 30 * 864e5; // used at once for 30 days; refreshed quietly in the background when older than an hour (a folder made from the add-in is added straight away)
 const dropTree = (jobId) => { treeCache = null; if (jobId) store.remove(TREE_KEY(jobId)); };
 function readSavedTree(jobId) { // the full folder list from earlier, kept on this computer ({ list, stale })
   try { const r = JSON.parse(store.get(TREE_KEY(jobId)) || "null"); if (r && Date.now() - r.at < TREE_MAX_AGE && Array.isArray(r.list)) return { list: r.list, stale: Date.now() - r.at >= TREE_FRESH }; } catch { /* ignore */ }
@@ -900,11 +918,13 @@ async function proxyFileError(res, what, fallback) {
   return new Error(fallback(res.status));
 }
 // Downloads a file from a signed link, through the proxy when the storage site refuses the browser (CORS).
+// A storage site that has refused the browser once is not tried directly again for a week (as for uploads): one wasted request less per download.
 async function fetchBytes(url) {
   let res;
   let via = "direct";
-  try { res = await fetch(url); }
-  catch { via = "Worker"; res = await fetch(base().replace(/\/api$/, "") + "/download", { headers: { "x-api-key": $("key").value.trim(), "x-download-url": url } }); }
+  const host = hostOf(url);
+  if (host && !directRefused(host)) { try { res = await fetch(url); } catch { markDirectRefused(host); } }
+  if (!res) { via = "Worker"; res = await fetch(base().replace(/\/api$/, "") + "/download", { headers: { "x-api-key": $("key").value.trim(), "x-download-url": url } }); }
   noteStorageHost(url, via);
   if (!res.ok) throw via === "Worker" ? await proxyFileError(res, "Downloading a file", (st) => `download failed (${st})`) : new Error(`download failed (${res.status})`);
   return new Uint8Array(await res.arrayBuffer());
@@ -1896,6 +1916,7 @@ $("send").addEventListener("click", async () => {
   let convLock = null; // held while a conversation PDF is being replaced
   let emailLock = null; // held while this one email is being saved
   let filed = false, attP = null; const attDocs = []; // attachments uploaded early (see startAtts) and whether the rest of the save went through
+  let newPdfOk = false, newEmlOk = false, emlDoc = null, pdfDoc = null, emlJob = null; // the .eml is saved while the PDF is drawn (taken back if the save then fails)
   try {
     const baseName = cleanName($("name").value).trim().replace(/\.(eml|pdf|msg)$/i, "");
     if (corrMissing && job) { setStatus("Creating Correspondence folder…", "busy"); await createCorrespondence(job); }
@@ -2013,6 +2034,14 @@ $("send").addEventListener("click", async () => {
     const emlName = `${fileBase}.eml`;
     let outlookFolderId = null; // known early, so the conversation PDF can link to the saved original email
     if (convOn && needPdf && needEml) { try { outlookFolderId = await ensureOutlookFolder(folderId, jobAtSend._id); } catch { /* tried again when the original email is saved */ } }
+    // The original email does not need the PDF, so it is saved now, while the PDF is drawn. If the PDF then fails it is taken back.
+    emlJob = needEml ? (async () => {
+      try {
+        const ofId = outlookFolderId || await ensureOutlookFolder(folderId, jobAtSend._id);
+        emlDoc = Object.assign(await uploadFile(emlName, "message/rfc822", eml, ofId, jobAtSend._id), { wbJob: jobAtSend._id });
+        newEmlOk = true;
+      } catch (e) { problems.push(`original email not saved (${e.message})`); }
+    })() : Promise.resolve();
     const fixName = async () => { // Wunderbuild adds " (1)" when a name is already taken: once the earlier copy is gone the new PDF takes its name
       if (!pdfDoc || !pdfDoc._id) return;
       try {
@@ -2048,7 +2077,6 @@ $("send").addEventListener("click", async () => {
       } catch (e) { notes.push(`the formatted PDF was not available (${e.message}), so a basic text PDF was saved instead`); } // a note, not a problem: it must not stop a draft from being sent
     }
     lap("conversation PDF read and drawn");
-    let newPdfOk = false, newEmlOk = false, emlDoc = null, pdfDoc = null;
     // The PDF and the original email are saved together; a failed PDF stops everything, a failed original email is only reported.
     let inPlaceDone = false; // the conversation PDF was replaced in its own document (only when the test on this computer showed Wunderbuild does that properly)
     const pdfJob = needPdf ? (async () => {
@@ -2063,18 +2091,11 @@ $("send").addEventListener("click", async () => {
       pdfDoc = await uploadFile(pdfName, "application/pdf", pdf, folderId, jobAtSend._id);
       newPdfOk = true;
     })() : Promise.resolve();
-    const emlJob = needEml ? (async () => {
-      try {
-        const ofId = outlookFolderId || await ensureOutlookFolder(folderId, jobAtSend._id);
-        emlDoc = await uploadFile(emlName, "message/rfc822", eml, ofId, jobAtSend._id);
-        newEmlOk = true;
-      } catch (e) { problems.push(`original email not saved (${e.message})`); }
-    })() : Promise.resolve();
     if (needPdf || needEml) setStatus(`Saving ${needPdf && needEml ? "PDF and original email" : needPdf ? "PDF" : "original email"}…`, "busy");
     const [pdfDone] = await Promise.allSettled([pdfJob, emlJob]);
     lap("PDF and original email uploaded");
     if (pdfDone.status === "rejected") { // nothing half-saved: take back the original email that was saved alongside
-      if (emlDoc) await removeOrJot(jobAtSend._id, emlDoc._id);
+      if (emlDoc) { await removeOrJot(jobAtSend._id, emlDoc._id); emlDoc = null; }
       throw pdfDone.reason;
     }
     if (newPdfOk && needEml && !newEmlOk && !inPlaceDone) { // the PDF has no reference of its own, so without the .eml a retry would save it twice: take it back
@@ -2082,12 +2103,18 @@ $("send").addEventListener("click", async () => {
       throw new Error(`Nothing was saved because the original email could not be filed (${problems[problems.length - 1] || "unknown problem"}).${removed ? "" : " A stray PDF could not be taken back just now; it will be removed automatically the next time you save to this job."} Please try again.`);
     }
     if (convUsed && newPdfOk && pdfDoc) rememberConvPdf(convKeys, jobAtSend._id, pdfDoc._id);
-    if (convOld && newPdfOk && !inPlaceDone && (!needEml || newEmlOk)) { // the updated conversation PDF is in, so the earlier version of it goes
-      const gone = await removeOrJot(jobAtSend._id, convOld._id); // a failure is remembered and retried at the next save to this job
-      if (!gone) notes.push("the earlier version of the conversation PDF could not be removed just now; it will be removed at the next save");
-      await fixName(); // the earlier PDF is gone, so the name is free again
-    }
-    releaseConvLock(convLock); convLock = null; // the conversation PDF is final: let the next person in
+    // The updated conversation PDF is in, so the earlier version of it goes and the new one takes its name. For a received email this
+    // happens after "Saved" is shown (the person has nothing to wait for); a draft does it first, because sending closes the panel.
+    const tidyConv = async () => {
+      if (convOld && newPdfOk && !inPlaceDone && (!needEml || newEmlOk)) {
+        const gone = await removeOrJot(jobAtSend._id, convOld._id); // a failure is remembered and retried at the next save to this job
+        if (!gone) notes.push("the earlier version of the conversation PDF could not be removed just now; it will be removed at the next save");
+        await fixName(); // the earlier PDF is gone, so the name is free again
+      }
+      releaseConvLock(convLock); convLock = null; // the conversation PDF is final: let the next person in
+    };
+    let tidyLater = null;
+    if (snap.compose || replace) await tidyConv(); else tidyLater = tidyConv;
     if (replace) { // the new copies are in, so the earlier copies of this draft can go
       { // the earlier copies of a draft go; one that cannot be removed now is remembered and removed at the next save (a note, not a problem: the new copies are saved)
         let left = 0;
@@ -2111,6 +2138,7 @@ $("send").addEventListener("click", async () => {
     if (snap.compose && snap.wbId) store.set(sentKey(snap.subject, snap.to), JSON.stringify({ at: Date.now(), id: snap.wbId })); // so the sent copy is recognised as saved
     saveConvRecord(convId, jobAtSend);
     rememberAddrJob(snap, jobAtSend._id);
+    rememberRecentJob(jobAtSend);
     if (id) { rememberSaved(id, jobAtSend._id); shareSaved(id, jobAtSend._id); }
     if (snap.compose) saveReplyRecord(convId, jobAtSend);
     if (snap.compose && pdfDoc && !convUsed) snap.pdfRef = `${jobAtSend._id}:${pdfDoc._id}`; // so the next save of this draft can replace this PDF
@@ -2146,7 +2174,18 @@ $("send").addEventListener("click", async () => {
     diag("save", `finished in ${Math.round((Date.now() - saveStart) / 100) / 10} s${problems.length ? ` with ${problems.length} problem(s)` : ""}`);
     lastResult = { msg, kind: problems.length ? "err" : "ok", subject: snap.subject };
     setStatus(msg, lastResult.kind);
+    if (tidyLater) { // a received email: "Saved" is already showing; the older conversation PDF is tidied away now
+      refreshSend();
+      const before = notes.length;
+      await tidyLater();
+      if (notes.length > before) { lastResult.msg = `${msg} Note: ${notes.slice(before).join("; ")}.`; setStatus(lastResult.msg, lastResult.kind); }
+      lap("older conversation PDF tidied away (after the result was shown)");
+    }
   } catch (e) {
+    if (emlJob && !filed && !newPdfOk) { // the original email was saved early, but the save stopped before its PDF: take it back, so a retry does not count it as saved
+      try { await emlJob; } catch { /* reported already */ }
+      if (emlDoc) { await removeOrJot(emlDoc.wbJob, emlDoc._id); emlDoc = null; }
+    }
     if (attP && !filed) { // the PDF or original email failed: the attachments saved ahead of them are taken back, so a retry does not save them twice
       try { await attP; } catch { /* ignore */ }
       for (const x of attDocs) { if (x.d) await removeOrJot(x.j, x.d); x.cb.checked = true; }
@@ -2667,6 +2706,12 @@ $("pcFiles").addEventListener("change", async () => {
     if (pendingRefresh) { pendingRefresh = false; refreshForItem(true); }
   }
   setStatus(attachSummary({ done, failed }), failed.length ? "err" : "ok");
+});
+$("openWbBtn").addEventListener("click", () => { // the folder the email (its PDF) is saved to
+  if (!job) return;
+  const url = wbLink(job._id, $("folder").value);
+  try { if (!window.open(url, "_blank", "noopener")) throw new Error("blocked"); }
+  catch { setStatus("Could not open Wunderbuild from here. Open the job in Wunderbuild and look in its Correspondence folder.", "err"); }
 });
 $("fmtPdf").addEventListener("change", () => store.set("wb_fmtpdf", $("fmtPdf").checked ? "1" : "0"));
 $("convPdf").addEventListener("change", () => store.set("wb_convpdf", $("convPdf").checked ? "1" : "0"));
