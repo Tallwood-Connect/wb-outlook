@@ -1,5 +1,5 @@
 /* Send to Wunderbuild: Outlook task pane. Uses the Wunderbuild public API (beta). */
-const APP_VERSION = "1.135"; // bump with every change sent to GitHub; must match data-v in taskpane.html
+const APP_VERSION = "1.136"; // bump with every change sent to GitHub; must match data-v in taskpane.html
 const DEFAULT_BASE = "https://wb-proxy.tallwood.workers.dev/api";
 // The Worker moved from wb-proxy.jason-984.workers.dev to wb-proxy.tallwood.workers.dev (2026-11-04). A saved address that still
 // uses the old one is switched over (this computer and the Outlook roaming copy that the automatic handler reads).
@@ -239,9 +239,23 @@ async function smartFill() {
     await chooseJob(rec.j);
     if (run !== fillRun) return; // another email was selected meanwhile
     $("convFound").hidden = false; $("convFound").title = `Job filled in from an earlier email in this conversation, saved ${fmtDate(rec.at)}. Check it is correct.`;
-  } else {
-    await autoMatch();
+    return;
   }
+  // Not saved from this computer: someone else may have saved this thread (the Worker's shared thread list).
+  const shared = job ? null : await threadJobFromWorker();
+  if (run !== fillRun || job) return;
+  if (shared) {
+    let jobs = null; try { jobs = await loadAllJobs(); } catch { /* the job list is needed to show the job */ }
+    if (run !== fillRun || job) return;
+    const j = (jobs || []).find((x) => x._id === shared.job);
+    if (j) {
+      await chooseJob(j);
+      if (run !== fillRun) return;
+      $("convFound").hidden = false; $("convFound").title = `Job filled in because an email in this thread was saved to it (by you or a colleague) on ${fmtDate(shared.at)}. Check it is correct.`;
+      return;
+    }
+  }
+  await autoMatch();
 }
 
 /* ---------- job search ---------- */
@@ -1455,10 +1469,12 @@ async function indexJobEmails(jobId) {
   if (!tree) throw new Error("no folder list");
   const out = tree.find((f) => f.path.toLowerCase() === "correspondence / outlook files");
   const ids = {};
-  if (out) for (const d of await listDocs(jobId, out.id, true)) {
+  const docs = out ? await listDocs(jobId, out.id, true) : [];
+  for (const d of docs) {
     const m = isEmlDoc(d) && /\[([^\[\]]+)\]\.eml$/i.exec(d.name || "");
     if (m) { const t = docSavedAt(d); ids[m[1].toLowerCase()] = t ? t.getTime() : 0; }
   }
+  backfillSaved(jobId, docs); // the shared list learns them too
   store.set(EML_PREFIX + jobId, JSON.stringify({ at: Date.now(), ids }));
   return Object.keys(ids).length;
 }
@@ -1467,14 +1483,72 @@ function rememberSaved(id, jobId, savedMs) { notSavedAt.delete(id + "_" + jobId)
 // Only the job id and the add-in's own random reference are sent. Any problem (older Worker, no database, offline) is ignored: Wunderbuild stays the truth.
 const workerRoot = () => base().replace(/\/api\/?$/, "");
 let sharedListOff = false; // the Worker has no database (501): not asked again until the panel is reopened
-async function workerSavedAt(jobId, id) { // when the email was saved (ms), or 0
-  if (sharedListOff || /\/\/api\.wunderbuild\.com/i.test(base())) return 0;
+// { ok: the Worker answered, at: when the email was saved (ms) or 0, filled: when this job's whole saved list was last sent to the Worker (0 = never) }
+async function workerSaved(jobId, id) {
+  const none = { ok: false, at: 0, filled: 0 };
+  if (sharedListOff || /\/\/api\.wunderbuild\.com/i.test(base())) return none;
   try {
     const r = await fetch(workerRoot() + "/saved/check", { method: "POST", headers: { "x-api-key": $("key").value.trim(), "Content-Type": "application/json" }, body: JSON.stringify({ job: jobId, refs: [id] }), signal: AbortSignal.timeout(3000) });
     if (r.status === 501) sharedListOff = true;
-    if (!r.ok) return 0;
-    const d = await r.json(); return (d && d.saved && Number(d.saved[id])) || 0;
-  } catch { return 0; }
+    if (!r.ok) return none;
+    const d = await r.json();
+    return { ok: true, at: (d && d.saved && Number(d.saved[id])) || 0, filled: Number(d && d.filled) || 0 };
+  } catch { return none; }
+}
+// Sends every saved-email reference found in a job's Correspondence / Outlook Files listing to the Worker, once per job, so afterwards
+// "not in the shared list" can be trusted and opening an email needs no Wunderbuild listing at all. Only references and the job id are sent.
+const backfilled = new Set();
+function backfillSaved(jobId, docs) {
+  if (sharedListOff || backfilled.has(jobId) || /\/\/api\.wunderbuild\.com/i.test(base())) return;
+  const refs = [...new Set((docs || []).map((d) => { const m = isEmlDoc(d) && /\[([^\[\]]+)\]\.eml$/i.exec(d.name || ""); return m ? m[1].toLowerCase() : ""; }).filter((r) => /^[a-z0-9_-]{4,64}$/.test(r)))];
+  if (refs.length > 2000) return; // a list this long is left to the normal checks
+  backfilled.add(jobId);
+  fetch(workerRoot() + "/saved/bulk", { method: "POST", headers: { "x-api-key": $("key").value.trim(), "Content-Type": "application/json" }, body: JSON.stringify({ job: jobId, refs, complete: true }), signal: AbortSignal.timeout(8000) })
+    .then((r) => { if (r.status === 501) sharedListOff = true; if (r.ok) diag("saved", `shared saved list filled in for this job (${refs.length} saved email(s))`); else backfilled.delete(jobId); })
+    .catch(() => backfilled.delete(jobId));
+}
+
+// Which job an email thread was saved to, shared through the Worker, so a colleague's save fills in the job for the rest of the thread.
+// Only one-way hashes of the emails' Message-IDs are sent (never the IDs, subjects or addresses).
+let threadsOff = false;
+async function threadKey(msgId) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(msgId).trim().toLowerCase()));
+  return [...new Uint8Array(d)].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const headerIds = (raw, name) => { // the <ids> in one header of a raw header block (folded lines joined)
+  const m = new RegExp(`^${name}:[ \\t]*((?:.*)(?:\\r?\\n[ \\t].*)*)`, "im").exec(String(raw || ""));
+  return m ? parseMsgIds(m[1]) : [];
+};
+// The Message-IDs that tie the open email to its thread: its own, the one it answers, and the earlier ones it lists.
+async function openThreadIds() {
+  const it = Office.context.mailbox.item, out = [];
+  if (!it) return out;
+  if (it.internetMessageId) out.push(String(it.internetMessageId));
+  if (isCompose()) { const h = await readThreadHeadersFromOutlook(); out.push(h.inReplyTo, ...(h.refs || [])); }
+  else if (typeof it.getAllInternetHeadersAsync === "function") {
+    const raw = await new Promise((resolve) => { const t = setTimeout(() => resolve(""), 2500); try { it.getAllInternetHeadersAsync((r) => { clearTimeout(t); resolve(r.status === Office.AsyncResultStatus.Succeeded ? r.value : ""); }); } catch { clearTimeout(t); resolve(""); } });
+    out.push(...headerIds(raw, "In-Reply-To"), ...headerIds(raw, "References"));
+  }
+  return [...new Set(out.filter(Boolean))].slice(-50);
+}
+async function threadJobFromWorker() {
+  if (threadsOff || /\/\/api\.wunderbuild\.com/i.test(base()) || !$("key").value.trim()) return null;
+  try {
+    const ids = await openThreadIds();
+    if (!ids.length) return null;
+    const keys = await Promise.all(ids.map(threadKey));
+    const r = await fetch(workerRoot() + "/threads/check", { method: "POST", headers: { "x-api-key": $("key").value.trim(), "Content-Type": "application/json" }, body: JSON.stringify({ keys }), signal: AbortSignal.timeout(3000) });
+    if (r.status === 501) threadsOff = true;
+    if (!r.ok) return null;
+    const d = await r.json();
+    return d && d.job ? d : null;
+  } catch { return null; }
+}
+function shareThread(jobId, ids) {
+  if (threadsOff || !ids || !ids.length || /\/\/api\.wunderbuild\.com/i.test(base())) return;
+  Promise.all([...new Set(ids.filter(Boolean))].slice(-50).map(threadKey)).then((keys) =>
+    fetch(workerRoot() + "/threads", { method: "POST", headers: { "x-api-key": $("key").value.trim(), "Content-Type": "application/json" }, body: JSON.stringify({ job: jobId, keys }), signal: AbortSignal.timeout(5000) })
+      .then((r) => { if (r.status === 501) threadsOff = true; })).catch(() => {});
 }
 function shareSaved(id, jobId) {
   if (sharedListOff || /\/\/api\.wunderbuild\.com/i.test(base())) return;
@@ -1493,12 +1567,14 @@ async function checkDuplicate() {
   const id = await emailId(item);
   if (run !== dupRun || job !== forJob) return;
   let mem = readSavedMark(id, forJob._id);
-  if (!mem) { // not known on this computer: a colleague may have saved it, which the Worker's shared list knows
-    const ms = await workerSavedAt(forJob._id, id);
-    if (run !== dupRun || job !== forJob) return;
-    if (ms) { rememberSaved(id, forJob._id, ms); mem = readSavedMark(id, forJob._id); }
-  }
-  const skipScan = !mem && notSavedAt.get(id + "_" + forJob._id) > Date.now() - 10 * 60 * 1000; // looked a moment ago: not saved
+  // The Worker's shared list knows every save made with the add-in since 1.115 (and, once a job is "filled", every older one in its
+  // Correspondence / Outlook Files). Its answer is trusted, so opening an email needs no Wunderbuild listing.
+  const w = await workerSaved(forJob._id, id);
+  if (run !== dupRun || job !== forJob) return;
+  if (w.at) { rememberSaved(id, forJob._id, w.at); mem = readSavedMark(id, forJob._id); }
+  const trusted = w.ok && (!!w.at || (w.filled > 0 && !mem)); // saved, or (whole list known and this PC does not say otherwise) not saved
+  if (trusted && !w.at) notSavedAt.set(id + "_" + forJob._id, Date.now());
+  const skipScan = trusted || (!mem && notSavedAt.get(id + "_" + forJob._id) > Date.now() - 10 * 60 * 1000); // looked a moment ago: not saved
   if (mem) { // saved earlier on this computer: show it straight away, confirm quietly below
     dupFound = true; savedAt = mem.saved ? new Date(mem.saved) : null;
     for (const row of $("attList").children) row.children[0].checked = false;
@@ -1509,7 +1585,8 @@ async function checkDuplicate() {
     const found = skipScan ? [] : await findExisting(forJob, $("folder").value, id, true);
     if (run !== dupRun || job !== forJob) return; // something changed meanwhile
     note.className = ""; note.textContent = "";
-    let both = found.some(isEmlDoc); // the .eml carries the reference; its PDF was saved with it
+    let both = found.some(isEmlDoc) || (skipScan && !!mem); // the .eml carries the reference; its PDF was saved with it
+    if (!skipScan && w.ok && !w.filled && found.all) backfillSaved(forJob._id, found.all); // the whole Outlook Files list was just read: share it once
     if (!skipScan) {
       if (both) rememberSaved(id, forJob._id, found.map(docSavedAt).filter(Boolean).sort((a, b) => a - b)[0] ? found.map(docSavedAt).filter(Boolean).sort((a, b) => a - b)[0].getTime() : (mem && mem.saved));
       else {
@@ -1940,6 +2017,7 @@ $("send").addEventListener("click", async () => {
     // Every read from Outlook is started right now, in the same moment, so there is no gap in which another click could swap the email.
     const textP = getBodyText(), emlP = snap.compose ? null : getEml().catch(() => null), htmlP = (useFmt || snap.compose) ? getBodyHtml() : Promise.resolve("");
     textP.catch(() => {}); if (emlP) emlP.catch(() => {});
+    const threadIdsP = openThreadIds().catch(() => []); // shared after the save, so colleagues' replies in this thread get the job filled in
     const htmlNow = await htmlP;
     const cidNames = new Set([...htmlNow.matchAll(/cid:([^"'\s)>]+)/gi)].map((m) => m[1].toLowerCase().split("@")[0]));
     // pictures can be listed by Outlook as ordinary attachments while the email shows them inline (common in replies)
@@ -2139,6 +2217,7 @@ $("send").addEventListener("click", async () => {
     saveConvRecord(convId, jobAtSend);
     rememberAddrJob(snap, jobAtSend._id);
     rememberRecentJob(jobAtSend);
+    threadIdsP.then((ids) => shareThread(jobAtSend._id, ids));
     if (id) { rememberSaved(id, jobAtSend._id); shareSaved(id, jobAtSend._id); }
     if (snap.compose) saveReplyRecord(convId, jobAtSend);
     if (snap.compose && pdfDoc && !convUsed) snap.pdfRef = `${jobAtSend._id}:${pdfDoc._id}`; // so the next save of this draft can replace this PDF
