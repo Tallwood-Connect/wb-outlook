@@ -1,5 +1,5 @@
 /* Send to Wunderbuild: Outlook task pane. Uses the Wunderbuild public API (beta). */
-const APP_VERSION = "1.132"; // bump with every change sent to GitHub; must match data-v in taskpane.html
+const APP_VERSION = "1.133"; // bump with every change sent to GitHub; must match data-v in taskpane.html
 const DEFAULT_BASE = "https://wb-proxy.tallwood.workers.dev/api";
 // The Worker moved from wb-proxy.jason-984.workers.dev to wb-proxy.tallwood.workers.dev (2026-11-04). A saved address that still
 // uses the old one is switched over (this computer and the Outlook roaming copy that the automatic handler reads).
@@ -316,7 +316,9 @@ async function applySubjectPrefix(remove, force) {
     const it = Office.context.mailbox.item;
     const now = await asyncVal((cb) => it.subject.getAsync(cb));
     if (run !== subjRun || now == null) return;
-    if (!remove && job && hasJobPrefix(now, job) && !(force && appliedPrefix && now.replace(LEAD_RE, "").trimStart().startsWith(appliedPrefix))) { appliedPrefix = ""; return; } // this job's details are already there (e.g. replying to an email that has them): leave it exactly as it is
+    // this job's details are already there (e.g. replying to an email that has them): leave it exactly as it is,
+    // unless a Settings switch was just changed (force): then the details are rewritten the new way, even when they came with a reply or forward
+    if (!remove && !force && job && hasJobPrefix(now, job)) { appliedPrefix = ""; return; }
     const { lead, rest } = splitSubject(now); // a "Re: " / "Fwd: " in front is kept; another job's details are replaced, never doubled
     const prefix = remove || !job ? "" : buildPrefix(job);
     const next = prefix ? `${lead}${prefix} ${rest}` : lead + rest; // e.g. "[J-01041 - Hann] " then the person's own words
@@ -2587,8 +2589,10 @@ function loadPrefs() {
 }
 function subjExample() {
   const j = job || { jobNumber: 1041, name: "Hann", address: "12 Example Street" };
-  const p = buildPrefix(j);
-  $("sjExample").textContent = p ? `Example: ${p} Your subject` : "Nothing selected: the subject will be left as typed.";
+  const p = buildPrefix(j), o = subjOpts();
+  const missing = job ? [o.addr && !String(job.address || "").trim() && "address", o.num && !fullJobNo(job) && "job number"].filter(Boolean) : [];
+  $("sjExample").textContent = (p ? `Example: ${p} Your subject` : "Nothing selected: the subject will be left as typed.") +
+    (missing.length ? ` (This job has no ${missing.join(" or ")} in Wunderbuild, so it is left out.)` : "");
 }
 [["sjNum", "wb_sj_num"], ["sjName", "wb_sj_name"], ["sjAddr", "wb_sj_addr"]].forEach(([id, k]) => $(id).addEventListener("change", () => {
   store.set(k, $(id).checked ? "1" : "0"); subjExample();

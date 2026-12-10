@@ -28,5 +28,37 @@ check(!has("[J-01041 - Hann] Ready", zoller), "another job number does not count
 check(has("[Hann - 12 Example Street] Ready", hann), "a plain job name works as before");
 check(!has("[Hannah Smith] Ready", { name: "Zoller - D", jobNumber: "J-01025", address: "" }), "an unrelated bracket does not count");
 
-if (bad) { console.log(`${bad} failed`); process.exit(1); }
-console.log("all passed");
+// The whole subject block (lines from "let appliedPrefix" to the end of applySubjectPrefix), run against a stand-in Outlook draft.
+const block = grab(/^let appliedPrefix = [\s\S]*?^async function applySubjectPrefix\(remove, force\) \{[\s\S]*?\n\}\n/m, "subject block");
+const extra = [grab(/^const norm = .*$/m, "norm"), grab(/^const fullJobNo = .*$/m, "fullJobNo"), grab(/^const asyncVal = .*$/m, "asyncVal")].join("\n");
+function draft(subject, opts) {
+  const store = { wb_sj_num: opts.num ? "1" : "0", wb_sj_name: "1", wb_sj_addr: opts.addr ? "1" : "0" };
+  const els = { subjNote: { textContent: "" }, subjPrefix: { checked: true }, name: { value: "" } };
+  const item = { subject: { getAsync: (cb) => cb({ status: "ok", value: item.s }), setAsync: (v, cb) => { item.s = v; cb({ status: "ok" }); } }, s: subject };
+  const env = { store: { get: (k) => (k in store ? store[k] : null) }, $: (id) => els[id], isCompose: () => true, cur: { subject }, job: opts.job,
+    Office: { AsyncResultStatus: { Succeeded: "ok" }, context: { mailbox: { item } } }, nameEdited: true, suggestName: () => "", refreshSend: () => {} };
+  const run = new Function(...Object.keys(env), extra + "\n" + block + "\nreturn { applySubjectPrefix, setStore: (k, v) => {} };");
+  return { api: run(...Object.values(env)), item, store };
+}
+
+(async () => {
+  const zollerAddr = { name: "Zoller - D", jobNumber: "J-01025", address: "162 Geographe Bay Road" };
+  // opening the forward: details already there, left alone
+  let d = draft("Fw: [Zoller] Ready for CDC Approval", { job: zollerAddr, addr: true });
+  await d.api.applySubjectPrefix();
+  check(d.item.s === "Fw: [Zoller] Ready for CDC Approval", "a forward that already has the job is left alone when it opens");
+  // turning the Address switch on (force): rewritten with the address, not doubled
+  await d.api.applySubjectPrefix(false, true);
+  check(d.item.s === "Fw: [Zoller - 162 Geographe Bay Road] Ready for CDC Approval", "turning Address on rewrites a forward's details with the address");
+  // turning on the job number too
+  d = draft("Re: [Zoller - 162 Geographe Bay Road] Ready", { job: zollerAddr, addr: true, num: true });
+  await d.api.applySubjectPrefix(false, true);
+  check(d.item.s === "Re: [J-01025 - Zoller - 162 Geographe Bay Road] Ready", "turning Job number on adds it to a reply's details, once");
+  // a forward carrying ANOTHER job's details is still replaced by this job's, not doubled
+  d = draft("Fw: [J-00999 - Smith] Hello", { job: zollerAddr, addr: false });
+  await d.api.applySubjectPrefix();
+  check(d.item.s === "Fw: [Zoller] Hello", "another job's details are replaced, not doubled");
+
+  if (bad) { console.log(`${bad} failed`); process.exit(1); }
+  console.log("all passed");
+})();
