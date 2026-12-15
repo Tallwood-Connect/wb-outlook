@@ -355,14 +355,31 @@
   }
   // Since add-in 1.137 a conversation PDF is put together from two parts, so a new reply can be added without drawing the whole
   // thread again: a cover (the header and a list of the messages) and the messages themselves, newest first.
+  // The cover always fills exactly one page: at most COVER_ROWS messages are listed (then "and n earlier"), each on one line, inside a
+  // box shorter than an A4 page, followed by a page break. So the messages always start on page 2 and a later save knows to skip page 1.
+  const COVER_ROWS = 30;
+  function coverInner(meta, t, topLink) {
+    const all = t.order.slice().reverse(), shown = all.slice(0, COVER_ROWS), more = all.length - shown.length;
+    const cell = "padding:3px 8px 3px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;vertical-align:top";
+    const rows = shown.map((e) => `<tr><td style="${cell};width:30%">${esc(fmtWhen(e.at))}</td>` +
+      `<td style="${cell};width:50%">${esc(e.from || "")}${e.dir === "sent" ? ' <span style="color:#777">(sent)</span>' : ""}</td>` +
+      `<td style="${cell};width:20%;color:#555">${(e.atts || []).length ? `${(e.atts || []).length} attachment${(e.atts || []).length === 1 ? "" : "s"}` : ""}</td></tr>`).join("");
+    return `<div style="height:235mm;overflow:hidden;break-after:page;page-break-after:always">` + convHeaderHtml(meta, t.order, t.branched, topLink) +
+      `<div style="font:12px Arial,Helvetica,sans-serif"><div style="font-weight:bold;margin:0 0 6px">Messages in this PDF (newest first)</div>` +
+      `<table style="border-collapse:collapse;width:100%;table-layout:fixed">${rows}</table>` +
+      (more > 0 ? `<div style="color:#555;margin-top:6px">and ${more} earlier message${more === 1 ? "" : "s"}</div>` : "") + `</div></div>`;
+  }
   function coverHtml(meta, opts) {
     const t = treeBody(meta, opts);
-    const rows = t.order.slice().reverse().map((e) => `<tr><td style="padding:4px 8px 4px 0;white-space:nowrap;vertical-align:top">${esc(fmtWhen(e.at))}</td>` +
-      `<td style="padding:4px 8px 4px 0;vertical-align:top">${esc(e.from || "")}${e.dir === "sent" ? ' <span style="color:#777">(sent)</span>' : ""}</td>` +
-      `<td style="padding:4px 0;vertical-align:top;color:#555">${(e.atts || []).length ? `${(e.atts || []).length} attachment${(e.atts || []).length === 1 ? "" : "s"}` : ""}</td></tr>`).join("");
-    return docShell(convHeaderHtml(meta, t.order, t.branched, safeUrl(opts && opts.topLink)) +
-      `<div style="font:12px Arial,Helvetica,sans-serif"><div style="font-weight:bold;margin:0 0 6px">Messages in this PDF (newest first)</div>` +
-      `<table style="border-collapse:collapse;width:100%">${rows}</table></div>`);
+    return docShell(coverInner(meta, t, safeUrl(opts && opts.topLink)));
+  }
+  // The cover and the messages in ONE page for the PDF service (Cloudflare's free plan draws one PDF every 10 seconds): page 1 is the
+  // cover, the messages follow. onlyEntry: draw just that email after the cover (it goes on top of the pages already drawn).
+  function bookHtml(meta, opts, onlyEntry) {
+    const t = treeBody(meta, opts);
+    const body = onlyEntry ? treeBody({ v: 1, subject: meta.subject, entries: [onlyEntry] }, opts) : t;
+    const { html, css } = dedupePictures(body.html);
+    return docShell(coverInner(meta, t, safeUrl(opts && opts.topLink)) + html, css);
   }
   function entriesHtml(meta, opts) {
     const t = treeBody(meta, opts);
@@ -503,5 +520,5 @@ function belongs(meta, e) {
   }
 
   root.WBThread = { normSubject, subjectKey, trim, sanitize, restyleHeaders, hashesOf, pairsOf, knownHashes, knownPairs, pageHtml, packMeta, unpackMeta, addEntry, resolveParents, personKey, parseQuoteHeader, belongs, threadKeys,
-    coverHtml, entriesHtml, canAddOnTop, joinAndNumber, pageCount };
+    coverHtml, entriesHtml, bookHtml, canAddOnTop, joinAndNumber, pageCount };
 })(typeof window !== "undefined" ? window : globalThis);

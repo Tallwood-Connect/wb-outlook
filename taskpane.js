@@ -1,5 +1,5 @@
 /* Send to Wunderbuild: Outlook task pane. Uses the Wunderbuild public API (beta). */
-const APP_VERSION = "1.138"; // bump with every change sent to GitHub; must match data-v in taskpane.html
+const APP_VERSION = "1.139"; // bump with every change sent to GitHub; must match data-v in taskpane.html
 const DEFAULT_BASE = "https://wb-proxy.tallwood.workers.dev/api";
 // The Worker moved from wb-proxy.jason-984.workers.dev to wb-proxy.tallwood.workers.dev (2026-11-04). A saved address that still
 // uses the old one is switched over (this computer and the Outlook roaming copy that the automatic handler reads).
@@ -1381,29 +1381,45 @@ async function buildConversationPdf({ snap, subject, bodyHtml, inl, id, jobId, d
   if (T.joinAndNumber && !layout2Off) {
     try {
       const add = !!(oldSnap && oldBytes && old && !continued && !dropped && oldBytes.length < 25 * 1048576 && T.canAddOnTop(oldSnap, meta, entry.id));
-      const bodyHtml2 = add ? T.entriesHtml({ v: 1, subject: meta.subject, entries: [entry] }, {}) : T.entriesHtml(meta, {});
-      const [cv, bd] = await Promise.all([renderPart(T.coverHtml(meta, { topLink })), renderPart(bodyHtml2)]);
-      if (!cv.off || !bd.off) { layout2Off = true; throw new Error("the PDF service on the Worker does not leave page numbers out yet"); }
-      meta.layout = 2; meta.coverPages = await T.pageCount(cv.bytes, L); meta.inc = add ? (oldSnap.inc || 0) + 1 : 0;
-      const parts = [{ bytes: cv.bytes }, { bytes: bd.bytes }];
+      // ONE request to the PDF service: the cover (always exactly page 1) and the messages, or the cover and only this email
+      const bk = await renderPart(T.bookHtml(meta, { topLink }, add ? entry : null));
+      if (!bk.off) { layout2Off = true; throw new Error("the PDF service on the Worker does not leave page numbers out yet"); }
+      meta.layout = 2; meta.coverPages = 1; meta.inc = add ? (oldSnap.inc || 0) + 1 : 0;
+      const parts = [{ bytes: bk.bytes }];
       if (add) parts.push({ bytes: oldBytes, skip: oldSnap.coverPages });
       const bytes = await T.packMeta(await T.joinAndNumber(parts, L), meta, L);
       diag("save", add ? `conversation PDF: only the new email was drawn and put on top (${meta.inc} in a row)` : "conversation PDF: drawn in full (cover and messages)");
       return { bytes, old, count: meta.entries.length, keys, continued, meta };
-    } catch (e) { diag("save", `conversation PDF in parts not used: ${e && e.message}; drawn as one page instead`); }
+    } catch (e) {
+      if (renderBusy()) throw e; // the PDF service is at its limit: drawing again now would only be refused too
+      diag("save", `conversation PDF in parts not used: ${e && e.message}; drawn as one page instead`);
+    }
   }
   delete meta.layout; delete meta.coverPages; delete meta.inc; // the older single-page layout: the next save draws it afresh
   const page = T.pageHtml(meta, { topLink });
   return { bytes: await T.packMeta(await renderPdf(page), meta, L), old, count: meta.entries.length, keys, continued, meta };
 }
 let layout2Off = false; // the Worker did not confirm it left the page numbers out (an older Worker): until the panel reopens, the one-page layout is used
-// One part of a conversation PDF, drawn by the Worker without page numbers ({footer:false}); off = the Worker confirmed it.
+// Cloudflare's free plan draws one PDF every 10 seconds for the whole account (the Worker waits that out and tries again). When the
+// Worker still reports the limit, this panel asks for no more PDFs for a minute, so one save does not use up the next few tries
+// with fallbacks that would be refused too (it saves a basic text PDF instead).
+let renderBlockedUntil = 0;
+const renderBusy = () => Date.now() < renderBlockedUntil;
+function noteRenderLimit(text) {
+  if (/\b429\b|rate limit|time limit/i.test(String(text || ""))) {
+    renderBlockedUntil = Date.now() + 60000;
+    diag("pdf", `the PDF service is at Cloudflare's limit${/daily|for today|per day/i.test(text) ? " for today (10 minutes of drawing a day on the free plan)" : ""}; no PDFs asked for during the next minute`);
+  }
+}
+const renderBusyError = () => new Error("the PDF service is at Cloudflare's limit just now (try again in a minute)");
+// One conversation PDF, drawn by the Worker without page numbers ({footer:false}); off = the Worker confirmed it.
 async function renderPart(html) {
   const b = base();
   if (/\/\/api\.wunderbuild\.com/i.test(b)) throw new Error("no Worker proxy in the API base URL");
-  const res = await fetch(b.replace(/\/api$/, "") + "/pdf", { method: "POST", signal: AbortSignal.timeout(60000),
+  if (renderBusy()) throw renderBusyError();
+  const res = await fetch(b.replace(/\/api$/, "") + "/pdf", { method: "POST", signal: AbortSignal.timeout(75000),
     headers: { "x-api-key": $("key").value.trim(), "Content-Type": "application/json" }, body: JSON.stringify({ html, footer: false }) });
-  if (!res.ok) throw new Error((await res.text()).slice(0, 160) || `status ${res.status}`);
+  if (!res.ok) { const t = await res.text(); noteRenderLimit(t); throw new Error(t.slice(0, 160) || `status ${res.status}`); }
   const bytes = new Uint8Array(await res.arrayBuffer());
   if (String.fromCharCode(...bytes.slice(0, 4)) !== "%PDF") throw new Error("the reply was not a PDF");
   return { bytes, off: res.headers.get("x-wb-footer") === "off" };
@@ -1436,7 +1452,8 @@ async function convCachePut(id, value) {
 async function renderPdf(html) {
   const b = base();
   if (/\/\/api\.wunderbuild\.com/i.test(b)) throw new Error("no Worker proxy in the API base URL");
-  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 60000);
+  if (renderBusy()) throw renderBusyError();
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 75000); // the Worker may wait out Cloudflare's limit (up to about 21 s)
   try {
     let res;
     try {
@@ -1446,7 +1463,7 @@ async function renderPdf(html) {
         body: JSON.stringify({ html }),
       });
     } catch (e) { throw new Error(e.name === "AbortError" ? "timed out" : "could not reach the Worker"); }
-    if (!res.ok) throw new Error((await res.text()).slice(0, 160) || `status ${res.status}`);
+    if (!res.ok) { const t = await res.text(); noteRenderLimit(t); throw new Error(t.slice(0, 160) || `status ${res.status}`); }
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (String.fromCharCode(...bytes.slice(0, 4)) !== "%PDF") throw new Error("the reply was not a PDF");
     return bytes;
@@ -1787,7 +1804,18 @@ function attType(a) {
   const m = /\.([a-z0-9]+)$/i.exec(a.name || "");
   return (m && EXT_TYPES[m[1].toLowerCase()]) || "application/octet-stream";
 }
-function getAttachment(a) {
+// Outlook sometimes answers "The Exchange server returned an error" for one attachment when many are read at once (15 Dec 2026: one
+// PDF of 34 attachments). That attachment is read again, up to twice, after a short pause.
+async function getAttachment(a) {
+  for (let i = 0; ; i++) {
+    try { return await getAttachmentOnce(a); } catch (e) {
+      if (i >= 2 || !/exchange server|server returned an error|internal ?server|timed? ?out|busy|try again/i.test(String(e && e.message))) throw e;
+      diag("save", `reading ${a.name || "an attachment"} from Outlook failed (${e.message}); trying again`);
+      await new Promise((ok) => setTimeout(ok, 1500 * (i + 1)));
+    }
+  }
+}
+function getAttachmentOnce(a) {
   return new Promise((resolve, reject) => {
     Office.context.mailbox.item.getAttachmentContentAsync(a.id, (r) => {
       if (r.status !== Office.AsyncResultStatus.Succeeded) return reject(new Error(r.error.message));
@@ -2253,7 +2281,8 @@ $("send").addEventListener("click", async () => {
         try {
           await storagePut(early.uploadUrl, "application/pdf", pdf, pdfName);
           pdfDoc = early; newPdfOk = true; pdfSizes = [EARLY_EST, pdf.length];
-          api(`/documents/job/${jobAtSend._id}/${early._id}`, { method: "PUT", body: JSON.stringify({ size: pdf.length }), low: true }) // the real size, in the background
+          // the real size, in the background. Wunderbuild wants the name and type with it (a size alone was refused with 400, 15 Dec 2026)
+          api(`/documents/job/${jobAtSend._id}/${early._id}`, { method: "PUT", body: JSON.stringify({ name: early.name || pdfName, type: "application/pdf", size: pdf.length, ...(folderId ? { folderId } : {}) }), low: true })
             .then(() => diag("save", "PDF saved to its early entry; size corrected")).catch((e) => diag("save", `PDF saved to its early entry; size not corrected (${e.message})`));
           return;
         } catch (e) {

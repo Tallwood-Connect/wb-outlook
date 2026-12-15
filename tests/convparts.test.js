@@ -31,6 +31,13 @@ const text = (doc, ref) => { const s = doc.context.lookup(ref); return s instanc
   check(!T.canAddOnTop(old, m2, "e2"), "an email saved again is drawn in full");
   check(/Messages in this PDF/.test(T.coverHtml(m3, {})) && /3 messages/.test(T.coverHtml(m3, {})), "the cover lists the messages and the count");
   check(!/Email conversation/.test(T.entriesHtml(m3, {})) && /email 3/.test(T.entriesHtml(m3, {})), "the messages part has no header");
+  // one request to the PDF service (Cloudflare's free plan draws one PDF every 10 seconds): cover, page break, messages
+  const book = T.bookHtml(m3, {}), only = T.bookHtml(m3, {}, m3.entries.find((e) => e.id === "e3"));
+  check(/Messages in this PDF/.test(book) && /break-after:page/.test(book) && /email 1/.test(book) && /email 3/.test(book), "one page for the service: cover, a page break, then every message");
+  check(/3 messages/.test(only) && /email 3/.test(only) && !/email 1/.test(only), "adding on top: the cover (with the new count) and only the new email");
+  let many = null; for (let i = 1; i <= 40; i++) many = T.addEntry(many, "Subj", mk(i, i - 1));
+  const cover40 = T.coverHtml(many, {});
+  check((cover40.match(/<tr>/g) || []).length === 30 && /and 10 earlier messages/.test(cover40) && /height:235mm;overflow:hidden/.test(cover40), "the cover lists at most 30 messages in a box shorter than a page, so it is always exactly page 1");
 
   // join, number, then reuse the result three more times
   let pdf = await T.joinAndNumber([{ bytes: await rendered(1, "cover") }, { bytes: await rendered(3, "body") }], L);
