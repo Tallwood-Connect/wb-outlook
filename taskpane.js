@@ -1,5 +1,5 @@
 /* Send to Wunderbuild: Outlook task pane. Uses the Wunderbuild public API (beta). */
-const APP_VERSION = "1.139"; // bump with every change sent to GitHub; must match data-v in taskpane.html
+const APP_VERSION = "1.140"; // bump with every change sent to GitHub; must match data-v in taskpane.html
 const DEFAULT_BASE = "https://wb-proxy.tallwood.workers.dev/api";
 // The Worker moved from wb-proxy.jason-984.workers.dev to wb-proxy.tallwood.workers.dev (2026-11-04). A saved address that still
 // uses the old one is switched over (this computer and the Outlook roaming copy that the automatic handler reads).
@@ -286,12 +286,16 @@ function subjectPrefixOn() { return isCompose() && $("subjPrefix").checked; }
 // Which job details go in the subject (Settings): kept on this computer.
 function subjOpts() { return { num: store.get("wb_sj_num") !== "0", name: store.get("wb_sj_name") !== "0", addr: store.get("wb_sj_addr") === "1" }; }
 const subjectJobName = (j) => String((j && j.name) || "").replace(/\s*[-–]\s*D\s*$/i, "").trim(); // the job name as used in subjects: drops a trailing "- D"
-function buildPrefix(j) { // e.g. "[J-01067 - Smith - 12 Example Street]": square brackets, hyphens between the chosen details
+// The address as written in subjects: a "#" in front of the house number (Jason, 18 Dec 2026): "#162 Geographe Bay Road", "#3/12 Smith St".
+// An address that does not start with a number ("Lot 100 ...") or already has the "#" is left as it is.
+const subjectAddress = (j) => String((j && j.address) || "").replace(/\s+/g, " ").trim().replace(/^(\d)/, "#$1");
+function buildPrefix(j) { // e.g. "[J-01067 - Smith - #12 Example Street]": square brackets, hyphens between the chosen details
   const o = subjOpts();
   const name = subjectJobName(j);
-  const parts = [o.num && fullJobNo(j), o.name && name, o.addr && String(j.address || "").replace(/\s+/g, " ").trim()].filter(Boolean);
+  const parts = [o.num && fullJobNo(j), o.name && name, o.addr && subjectAddress(j)].filter(Boolean);
   return parts.length ? `[${parts.join(" - ")}]` : "";
 }
+const PREFIX_GAP = "  "; // two spaces between the closing bracket and the person's own words (Jason, 18 Dec 2026)
 // Does the subject (after any Re:/Fwd:) already start with this job's number, in any layout?
 // "J-01041 - Hann - …", "J-01041 Hann - …" and older ones with an address all count, so nothing is ever added twice.
 function hasJobPrefix(subject, j) {
@@ -342,7 +346,7 @@ async function applySubjectPrefix(remove, force) {
     // Settings switches, and never doubled: every copy at the front is taken off and one is put back.
     const { lead, rest } = splitSubject(now); // a "Re: " / "Fwd: " in front is kept; another job's details are replaced, never doubled
     const prefix = remove || !job ? "" : buildPrefix(job);
-    const next = prefix ? `${lead}${prefix} ${rest}` : lead + rest; // e.g. "[J-01041 - Hann] " then the person's own words
+    const next = prefix ? `${lead}${prefix}${PREFIX_GAP}${rest}` : lead + rest; // e.g. "[J-01041 - Hann]  " then the person's own words
     appliedPrefix = prefix;
     if (!remove && job && !prefix) $("subjNote").textContent = "No job details are selected for the subject. Turn some on in Settings.";
     if (next.trimEnd() === now.trimEnd()) return; // Outlook may trim the trailing space
@@ -2844,7 +2848,7 @@ function subjExample() {
   const j = job || { jobNumber: 1041, name: "Hann", address: "12 Example Street" };
   const p = buildPrefix(j), o = subjOpts();
   const missing = job ? [o.addr && !String(job.address || "").trim() && "address", o.num && !fullJobNo(job) && "job number"].filter(Boolean) : [];
-  $("sjExample").textContent = (p ? `Example: ${p} Your subject` : "Nothing selected: the subject will be left as typed.") +
+  $("sjExample").textContent = (p ? `Example: ${p}\u00a0 Your subject` : "Nothing selected: the subject will be left as typed.") +
     (missing.length ? ` (This job has no ${missing.join(" or ")} in Wunderbuild, so it is left out.)` : "");
 }
 [["sjNum", "wb_sj_num"], ["sjName", "wb_sj_name"], ["sjAddr", "wb_sj_addr"]].forEach(([id, k]) => $(id).addEventListener("change", () => {

@@ -46,39 +46,49 @@ function draft(subject, opts) {
   // opening a forward: the details it carries are rewritten to match the switches (name + address on)
   let d = draft("Fw: [Zoller] Ready for CDC Approval", { job: zollerAddr, addr: true });
   await d.api.applySubjectPrefix();
-  check(d.item.s === "Fw: [Zoller - 162 Geographe Bay Road] Ready for CDC Approval", "a forward's details are rewritten to match the switches when it opens");
+  check(d.item.s === "Fw: [Zoller - #162 Geographe Bay Road]  Ready for CDC Approval", "a forward's details are rewritten to match the switches when it opens");
   await d.api.applySubjectPrefix();
-  check(d.item.s === "Fw: [Zoller - 162 Geographe Bay Road] Ready for CDC Approval", "running again changes nothing (never doubled)");
+  check(d.item.s === "Fw: [Zoller - #162 Geographe Bay Road]  Ready for CDC Approval", "running again changes nothing (never doubled)");
   // switches say name only: the address that came with the reply is taken out to match
   d = draft("Re: [Zoller - 162 Geographe Bay Road] Ready", { job: zollerAddr, addr: false });
   await d.api.applySubjectPrefix();
-  check(d.item.s === "Re: [Zoller] Ready", "a reply's details follow the switches (address off: taken out)");
+  check(d.item.s === "Re: [Zoller]  Ready", "a reply's details follow the switches (address off: taken out)");
   // a subject already doubled by the old add-in is repaired
   d = draft("Fw: [Zoller] [Zoller - 162 Geographe Bay Road] Ready for CDC Approval", { job: zollerAddr, addr: true });
   await d.api.applySubjectPrefix();
-  check(d.item.s === "Fw: [Zoller - 162 Geographe Bay Road] Ready for CDC Approval", "an already doubled subject ends with one copy");
+  check(d.item.s === "Fw: [Zoller - #162 Geographe Bay Road]  Ready for CDC Approval", "an already doubled subject ends with one copy");
   // a reply to a reply with old and new layouts
   d = draft("RE: Fw: J-01025 Zoller - [J-01025 - Zoller] Ready", { job: zollerAddr, addr: false, num: true });
   await d.api.applySubjectPrefix();
-  check(d.item.s === "RE: Fw: [J-01025 - Zoller] Ready", "old and new layouts together end with one copy");
+  check(d.item.s === "RE: Fw: [J-01025 - Zoller]  Ready", "old and new layouts together end with one copy");
   // an unrelated bracket (not a job) is kept
   d = draft("Fw: [External] Ready", { job: zollerAddr, addr: false });
   await d.api.applySubjectPrefix();
-  check(d.item.s === "Fw: [Zoller] [External] Ready", "a bracket that is not job details is kept");
+  check(d.item.s === "Fw: [Zoller]  [External] Ready", "a bracket that is not job details is kept");
+  // the new layout (18 Dec 2026): "#" before the house number, two spaces after the bracket; a subject already in it is left alone
+  d = draft("Re: [Zoller - #162 Geographe Bay Road]  Ready", { job: zollerAddr, addr: true });
+  await d.api.applySubjectPrefix();
+  check(d.item.s === "Re: [Zoller - #162 Geographe Bay Road]  Ready", "a subject already in the new layout is not changed");
+  d = draft("Ready", { job: { name: "Soulos - D", jobNumber: "J-01042", address: "Lot 100 Austral Parade" }, addr: true });
+  await d.api.applySubjectPrefix();
+  check(d.item.s === "[Soulos - Lot 100 Austral Parade]  Ready", "an address that starts with a word gets no \"#\"");
+  d = draft("Ready", { job: { name: "Hann", jobNumber: "J-01041", address: "3/12 Example Street" }, addr: true });
+  await d.api.applySubjectPrefix();
+  check(d.item.s === "[Hann - #3/12 Example Street]  Ready", "a unit number gets the \"#\" in front");
   // turning the Address switch on (force) on a draft the add-in already set
   d = draft("Fw: [Zoller] Ready for CDC Approval", { job: zollerAddr, addr: false });
   await d.api.applySubjectPrefix();
   d.store.wb_sj_addr = "1";
   await d.api.applySubjectPrefix(false, true);
-  check(d.item.s === "Fw: [Zoller - 162 Geographe Bay Road] Ready for CDC Approval", "turning Address on rewrites the details with the address");
+  check(d.item.s === "Fw: [Zoller - #162 Geographe Bay Road]  Ready for CDC Approval", "turning Address on rewrites the details with the address");
   // turning on the job number too
   d = draft("Re: [Zoller - 162 Geographe Bay Road] Ready", { job: zollerAddr, addr: true, num: true });
   await d.api.applySubjectPrefix(false, true);
-  check(d.item.s === "Re: [J-01025 - Zoller - 162 Geographe Bay Road] Ready", "turning Job number on adds it to a reply's details, once");
+  check(d.item.s === "Re: [J-01025 - Zoller - #162 Geographe Bay Road]  Ready", "turning Job number on adds it to a reply's details, once");
   // a forward carrying ANOTHER job's details is still replaced by this job's, not doubled
   d = draft("Fw: [J-00999 - Smith] Hello", { job: zollerAddr, addr: false });
   await d.api.applySubjectPrefix();
-  check(d.item.s === "Fw: [Zoller] Hello", "another job's details are replaced, not doubled");
+  check(d.item.s === "Fw: [Zoller]  Hello", "another job's details are replaced, not doubled");
 
   if (bad) { console.log(`${bad} failed`); process.exit(1); }
   console.log("all passed");
